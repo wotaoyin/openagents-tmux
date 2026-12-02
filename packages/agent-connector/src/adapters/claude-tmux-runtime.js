@@ -134,8 +134,9 @@ function oneLine(s, max = 120) {
  * compaction), and the sender is named only when it changed (`sender` null
  * otherwise).
  */
-function buildPastedPrompt({ intro, agentName, title, channel, sender, content, sharedFolder, main }) {
+function buildPastedPrompt({ intro, agentName, title, channel, sender, content, sharedFolder, main, notice }) {
   const parts = [];
+  if (notice) parts.push(`[OpenAgents] ${String(notice).trim()}`);
   const where = `the OpenAgents thread "${oneLine(title || channel, 80)}"${title && channel ? ` (${channel})` : ''}`;
   if (intro && main) {
     parts.push(`[OpenAgents] You are the agent "${oneLine(agentName, 60)}", and this terminal is your main session: a direct conversation, running in your own agent folder. `

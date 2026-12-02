@@ -78,6 +78,7 @@ describe('claude tmux runtime: prompts', () => {
     assert.match(full, /\n\nFrom Wotao:\nline1\nline2$/);
     assert.match(rt.buildPastedPrompt({ intro: 'brief', title: 'T', content: 'x' }), /^\[OpenAgents\] Reminder: .*\n\nx$/);
     assert.equal(rt.buildPastedPrompt({ intro: null, sender: null, content: ' /clear ' }), '/clear');
+    assert.equal(rt.buildPastedPrompt({ notice: 'Folder moved to /x.', content: 'hi' }), '[OpenAgents] Folder moved to /x.\n\nhi');
   });
 
   it('matches a submitted prompt to the pasted text', () => {

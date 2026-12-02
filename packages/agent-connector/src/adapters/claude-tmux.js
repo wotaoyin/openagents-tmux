@@ -181,6 +181,9 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       // compaction), or null. And who spoke last, so a sender is named only
       // when it changes.
       introLevel: null, lastSender: null,
+      // A one-time note for the next pasted message (e.g. the thread's
+      // folder moved), cleared once delivered.
+      notice: null,
       // in memory
       ready: false, turnActive: false, pending: null, userStopped: false, expectEnd: false,
       externalPrompt: null, partial: '', responseModel: null, title: null,
@@ -201,7 +204,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   _loadThreadState(st) {
     try {
       const saved = JSON.parse(fs.readFileSync(path.join(st.spool, 'state.json'), 'utf-8'));
-      for (const k of ['sessionId', 'transcriptPath', 'transcriptOffset', 'lastDeliveredAt', 'spawnMode', 'spawnModel', 'pinnedHash', 'mcpConfigFile', 'introLevel', 'lastSender', 'title', 'lastActivity']) {
+      for (const k of ['sessionId', 'transcriptPath', 'transcriptOffset', 'lastDeliveredAt', 'spawnMode', 'spawnModel', 'pinnedHash', 'mcpConfigFile', 'introLevel', 'lastSender', 'title', 'lastActivity', 'notice']) {
         if (saved[k] !== undefined) st[k] = saved[k];
       }
       // A conversation stays in the folder it started in: Claude Code
@@ -217,7 +220,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       lastDeliveredAt: st.lastDeliveredAt, spawnMode: st.spawnMode, spawnModel: st.spawnModel,
       pinnedHash: st.pinnedHash, mcpConfigFile: st.mcpConfigFile,
       introLevel: st.introLevel, lastSender: st.lastSender, title: st.title,
-      lastActivity: st.lastActivity, main: st.main,
+      lastActivity: st.lastActivity, main: st.main, notice: st.notice,
       // For `agn attach` listings.
       busy: !!(st.pending || st.turnActive),
       queued: (this._channelQueues && this._channelQueues[st.channel] ? this._channelQueues[st.channel].length : 0),
@@ -936,6 +939,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       sharedFolder: !st.main && path.resolve(st.cwd) !== path.resolve(this._agentDir()),
       sender: sender !== st.lastSender && !/CURRENT REQUEST from /.test(turnContent) ? sender : null,
       content: turnContent,
+      notice: st.notice,
     });
     let resolveTurn;
     const outcome = new Promise((r) => { resolveTurn = r; });
@@ -954,6 +958,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     st.lastDeliveredAt = Date.parse(msg.createdAt || '') || Date.now();
     st.lastActivity = Date.now();
     st.introLevel = null;
+    st.notice = null;
     st.lastSender = sender;
     this._saveThreadState(st);
 
