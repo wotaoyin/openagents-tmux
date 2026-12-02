@@ -63,9 +63,17 @@ const ADAPTER_MAP = {
   kiro: KiroAdapter,
 };
 
-/** OPENAGENTS_CLAUDE_RUNTIME=tmux in the agent's env selects ClaudeTmuxAdapter. */
-function wantsTmuxRuntime(env) {
-  return String((env && env.OPENAGENTS_CLAUDE_RUNTIME) || '').trim().toLowerCase() === 'tmux';
+// The agent types that can run as one live TUI per thread, in tmux
+// (docs/claude-tmux.md), and the env var that turns it on for each.
+const TMUX_RUNTIMES = {
+  claude: { envVar: 'OPENAGENTS_CLAUDE_RUNTIME', module: './claude-tmux' },
+  codex: { envVar: 'OPENAGENTS_CODEX_RUNTIME', module: './codex-tmux' },
+};
+
+/** OPENAGENTS_<CLI>_RUNTIME=tmux in the agent's env selects the tmux adapter (Claude by default). */
+function wantsTmuxRuntime(env, type = 'claude') {
+  const rtm = TMUX_RUNTIMES[type];
+  return !!rtm && String((env && env[rtm.envVar]) || '').trim().toLowerCase() === 'tmux';
 }
 
 /**
@@ -75,10 +83,10 @@ function wantsTmuxRuntime(env) {
  * @returns {BaseAdapter}
  */
 function createAdapter(type, opts) {
-  // One live Claude Code TUI per thread, in tmux (docs/claude-tmux.md).
-  if (type === 'claude' && wantsTmuxRuntime(opts && opts.agentEnv)) {
-    const ClaudeTmuxAdapter = require('./claude-tmux');
-    return new ClaudeTmuxAdapter(opts);
+  // One live Claude Code / Codex TUI per thread, in tmux (docs/claude-tmux.md).
+  if (wantsTmuxRuntime(opts && opts.agentEnv, type)) {
+    const TmuxAdapter = require(TMUX_RUNTIMES[type].module);
+    return new TmuxAdapter(opts);
   }
   const AdapterClass = ADAPTER_MAP[type];
   if (!AdapterClass) {

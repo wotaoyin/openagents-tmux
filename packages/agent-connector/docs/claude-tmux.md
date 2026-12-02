@@ -1,10 +1,10 @@
-# Claude in tmux: one live Claude Code TUI per thread
+# Claude and Codex in tmux: one live CLI TUI per thread
 
-Status: Phase 1 (Claude only). Codex is planned to follow the same shape.
+Status: Claude Code and Codex. Both run on one shared runtime (`tmux-runtime-mixin.js`); `claude-tmux.js` and `codex-tmux.js` hold what is particular to each CLI (see [Codex](#codex) below).
 
 ## What it does
 
-When an agent of type `claude` runs with `OPENAGENTS_CLAUDE_RUNTIME=tmux`, every thread it works in gets its own **long-lived, interactive Claude Code TUI** running in tmux. There is no headless `claude -p` process.
+When an agent of type `claude` runs with `OPENAGENTS_CLAUDE_RUNTIME=tmux` (or of type `codex` with `OPENAGENTS_CODEX_RUNTIME=tmux`), every thread it works in gets its own **long-lived, interactive Claude Code (or Codex) TUI** running in tmux. There is no headless `claude -p` or `codex exec` process. Claude and Codex agents can work in the same thread: each gets a pane in the thread's tmux session and works in the same thread folder.
 
 - **Three kinds of folder.**
   - **Agent:** each agent has its own folder (`~/.openagents/agents/<name>`, or its configured path). It holds the agent's `ROLE.md` and `THREADS.md`, and is where its main session runs.
@@ -45,9 +45,9 @@ Set the variable in the agent's `env` in `~/.openagents/daemon.yaml`:
   env: {"OPENAGENTS_AUTH_MODE":"cli_login","OPENAGENTS_CLAUDE_RUNTIME":"tmux"}
 ```
 
-To enable it for every Claude agent on the machine, including agents added later in the Launcher, run `agn env claude --set OPENAGENTS_CLAUDE_RUNTIME=tmux` instead.
+To enable it for every Claude agent on the machine, including agents added later in the Launcher, run `agn env claude --set OPENAGENTS_CLAUDE_RUNTIME=tmux` instead. For Codex agents, `OPENAGENTS_CODEX_RUNTIME=tmux` (`agn env codex --set OPENAGENTS_CODEX_RUNTIME=tmux`).
 
-The agent's type, catalog entry and server record are unchanged. `createAdapter('claude', …)` picks `ClaudeTmuxAdapter` when the variable is set. **No server change and no redeploy are needed.**
+The agent's type, catalog entry and server record are unchanged. `createAdapter('claude', …)` picks `ClaudeTmuxAdapter` (and `createAdapter('codex', …)` `CodexTmuxAdapter`) when the variable is set. **No server change and no redeploy are needed.**
 
 ## Layout
 
@@ -61,7 +61,8 @@ The agent's type, catalog entry and server record are unchanged. `createAdapter(
   state.json        channel, session id, transcript path + read offset, last delivered message time
   launch.sh         0700; exports the agent env, cd's to the thread folder, execs claude
   system-prompt.md  OpenAgents system prompt (--append-system-prompt-file)
-  settings.json     hooks only (--settings); merged with the user's own settings
+  settings.json     hooks only (--settings); merged with the user's own settings (Claude)
+  mcp.sh            0700; starts the workspace MCP server with the token in its env (Codex)
   events/           one JSON file per hook call, written by claude-tmux-hook.js
 tmux -u -L openagents  session "oa-<slug>", a pane per agent (@oa_key, @oa_label); "oa-main" for main sessions
                        (UTF-8 forced: a GUI-launched daemon often has no locale)
@@ -97,4 +98,25 @@ Mode or model changes respawn the TUI with `--resume` while it is idle, like the
 - **Guest (read-only) turns** fall back to the headless `ClaudeAdapter` path, so a guest never types into the owner's live session.
 - **Permission prompts are still bypassed** in execute mode. A `Notification` hook posts a status when Claude waits for input in the terminal; relaying approvals to the thread is a later step.
 - **No "Open terminal" button** in the Launcher yet; use `agn attach`.
-- **No Codex** yet.
+
+## Codex
+
+`CodexTmuxAdapter` (`codex-tmux.js`, helpers in `codex-tmux-runtime.js`) runs the same runtime with Codex's own launch and event shapes. Verified against codex-cli 0.170–0.173.
+
+- **Launch.** A new conversation is `codex [opts]`; a known one is `codex resume <id> [opts]`. An id Codex no longer has makes it exit at once, and the thread starts fresh from its recap, as with Claude.
+- **Options.** Everything is passed as `-c` overrides, so nothing is written to `~/.codex/config.toml` or to the shared thread folder:
+  - permissions are bypassed as in `codex exec` (`--dangerously-bypass-approvals-and-sandbox`), and our own hooks skip Codex's hook-trust prompt (`--dangerously-bypass-hook-trust`);
+  - `check_for_update_on_startup=false`: Codex's update menu would otherwise take the first keystroke, and Enter on it runs "Update now";
+  - `developer_instructions`: the OpenAgents system prompt (the same MCP-mode prompt Claude gets), installed skills, the workspace folder's `CLAUDE.md` (Codex does not read instructions from parent folders) and the agent's `ROLE.md`;
+  - `mcp_servers.openagents_workspace`: the workspace tools. The server is started by `mcp.sh` in the agent's spool folder (0700), which holds the token. So the token is not on a command line, not in the thread folder, and not in Codex's environment, where every command Codex runs would see it;
+  - `hooks.<Event>`: the hook script, for SessionStart, UserPromptSubmit, PreToolUse, Stop, SessionEnd and Interrupt.
+- **Ready.** Codex starts a session (its SessionStart, with the session id and rollout path) only with the first prompt. The TUI counts as ready once its input box shows ("? for shortcuts").
+- **Output.**
+  - `commentary` messages in the rollout (`~/.codex/sessions/…/rollout-*.jsonl`) become `thinking`;
+  - tool calls come from PreToolUse hooks (the rollout records them as code for Codex's tool runner), and `workspace_put_todos` becomes the thread's todo list;
+  - Stop's `last_assistant_message` is the reply.
+- **Esc** fires an `Interrupt` hook, which ends the turn as stopped.
+- **`/clear` and `/new`** start a new session only with the next prompt. A `/clear` sent from the thread re-introduces the thread in the next message; one typed in the terminal is noticed only when its next prompt starts, so the thread message right after it does not carry the introduction (the one after does).
+- **Slash commands.** Codex prints most of them (`/status`) into the transcript; the lines between the echoed command and the input box are posted. A picker (`/model`) is reported and closed with Esc, like Claude's panels.
+- **No plan mode, no background sessions.** The headless Codex adapter has neither; a guest turn still runs headless.
+- **Codex warns** "Running without the shared background server" (the `-c` overrides need its embedded mode). It is harmless.

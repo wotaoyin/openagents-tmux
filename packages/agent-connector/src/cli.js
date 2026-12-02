@@ -753,7 +753,7 @@ async function cmdLogs(connector, flags, positional) {
 }
 
 /**
- * `agn attach` — the live agent terminals (Claude tmux runtime,
+ * `agn attach` — the live agent terminals (Claude / Codex tmux runtime,
  * docs/claude-tmux.md). Each thread has one tmux session with a pane per
  * agent; agents' main (DM) sessions share `oa-main`.
  *   agn attach                    list threads, their agents and what they're doing
