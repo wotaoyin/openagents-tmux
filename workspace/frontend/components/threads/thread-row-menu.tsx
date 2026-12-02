@@ -2,7 +2,7 @@
 
 import type { ReactNode } from 'react';
 import { toast } from 'sonner';
-import { Archive, ArchiveRestore, GitFork, Hash, MessageSquare, MoreVertical, Pencil, Pin, PinOff, Star, Trash2 } from 'lucide-react';
+import { Archive, ArchiveRestore, GitFork, Hash, MessageSquare, MoreVertical, Pencil, Pin, PinOff, RotateCcw, Star, SquareTerminal, Trash2 } from 'lucide-react';
 import { cn } from '@/lib/utils';
 import { useT } from '@/lib/i18n';
 import { useWorkspace } from '@/lib/workspace-context';
@@ -12,6 +12,8 @@ import {
   DropdownMenu, DropdownMenuContent, DropdownMenuGroup, DropdownMenuItem, DropdownMenuSeparator, DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu';
 import { useConfirm, usePrompt } from '@/components/ui/dialogs-provider';
+import { copyText } from '@/components/settings/members/copy-text';
+import { workspaceApi } from '@/lib/api';
 
 /** The ⋮ menu on a thread row: rename, fork, channel/pin/star/archive, delete. */
 export function ThreadRowMenu({ session, projectActions }: { session: WorkspaceSession; projectActions?: ReactNode }) {
@@ -47,6 +49,25 @@ export function ThreadRowMenu({ session, projectActions }: { session: WorkspaceS
     }
   };
 
+  // Agents running in live terminals (tmux runtime) can be attached to from
+  // a terminal on their computer: hand over the command rather than open one.
+  const terminalCommand = `agn attach ${session.sessionId}`;
+  const copyTerminalCommand = async () => {
+    if (await copyText(terminalCommand)) toast.success(t('threads.terminalCommandCopied', { command: terminalCommand }));
+    else toast.error(t('threads.terminalCommandCopyFailed', { command: terminalCommand }));
+  };
+
+  // Each agent resumes the terminal it began for this thread (one never
+  // started is left alone); agents without live terminals ignore it.
+  const restartTerminals = async () => {
+    const results = await Promise.allSettled(session.participants.map((name) =>
+      workspaceApi.sendAgentControl(name, 'restart_terminal', { channel: session.sessionId })));
+    const sent = results.filter((r) => r.status === 'fulfilled').length;
+    if (sent > 0) toast.success(t('threads.restartTerminalsSent', { count: sent }));
+    else toast.error(t('threads.restartTerminalsFailed'));
+  };
+  const hasAgents = session.participants.length > 0;
+
   // Deleted threads are filtered out of the list with no way back, so confirm first.
   const remove = async () => {
     const ok = await confirm({
@@ -81,6 +102,18 @@ export function ThreadRowMenu({ session, projectActions }: { session: WorkspaceS
             <GitFork />
             <span>{t('threads.forkMenu')}</span>
           </DropdownMenuItem>
+          {hasAgents && (
+            <DropdownMenuItem onClick={(e) => { e.stopPropagation(); void copyTerminalCommand(); }}>
+              <SquareTerminal />
+              <span>{t('threads.copyTerminalCommand')}</span>
+            </DropdownMenuItem>
+          )}
+          {hasAgents && (
+            <DropdownMenuItem onClick={(e) => { e.stopPropagation(); void restartTerminals(); }}>
+              <RotateCcw />
+              <span>{t('threads.restartTerminals')}</span>
+            </DropdownMenuItem>
+          )}
           <DropdownMenuItem onClick={(e) => {
             e.stopPropagation();
             void updateSession(session.sessionId, { isChannel: !session.isChannel })
