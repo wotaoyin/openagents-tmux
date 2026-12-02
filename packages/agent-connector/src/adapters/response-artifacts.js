@@ -1,5 +1,6 @@
 'use strict';
 const fs = require('node:fs/promises');
+const os = require('node:os');
 const path = require('node:path');
 const { fileURLToPath } = require('node:url');
 
@@ -41,9 +42,11 @@ async function segmentsBelow(root, real) {
   }
 }
 
-// Only explicit document links in the final answer are delivery candidates.
-// Never scan a directory, code block, or the agent's intermediate tool output.
-function localDocumentLinks(content, types = DOCUMENT_TYPES) {
+// Only explicit document links in the final answer are delivery candidates
+// (with `codePaths`, also a full path written as inline code, e.g.
+// `/Users/me/thread/paper.pdf`). Never scan a directory, code block, or the
+// agent's intermediate tool output.
+function localDocumentLinks(content, types = DOCUMENT_TYPES, { codePaths = false } = {}) {
   const text = String(content || '').replace(/```[\s\S]*?```|~~~[\s\S]*?~~~/g, '');
   const links = [];
   const pattern = /(?<!!)\[[^\]\n]+\]\(\s*(?:<([^>]+)>|([^\s)]+))(?:\s+"[^"]*")?\s*\)/g;
@@ -59,6 +62,16 @@ function localDocumentLinks(content, types = DOCUMENT_TYPES) {
     } catch { /* Malformed URLs are ordinary prose, not file reads. */ }
     if (links.length >= MAX_ARTIFACTS) break;
   }
+  if (codePaths) {
+    for (const match of text.matchAll(/(?<!`)`([^`\n]+)`(?!`)/g)) {
+      if (links.length >= MAX_ARTIFACTS) break;
+      const raw = match[1].trim();
+      if (!/^(?:\/|~\/)/.test(raw)) continue;
+      const filename = raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(2)) : raw;
+      if (!typeFor(filename, types)) continue;
+      if (!links.some(link => link.path === filename)) links.push({ href: match[0], path: filename, code: true });
+    }
+  }
   return links;
 }
 
@@ -66,10 +79,11 @@ function localDocumentLinks(content, types = DOCUMENT_TYPES) {
  * Deliver explicitly linked local outputs with the same access scope as the
  * reply. A link is delivered only when its file lies inside one of the
  * allowed folders: `workingDir`, or `roots` when given (first match wins).
- * `types` (extension -> MIME type) and `maxBytes` widen what is delivered;
- * the defaults are HTML / Markdown documents up to 5 MB.
+ * `types` (extension -> MIME type) and `maxBytes` widen what is delivered,
+ * and `codePaths` also takes full paths written as inline code; the
+ * defaults are HTML / Markdown documents up to 5 MB, explicit links only.
  */
-async function publishResponseArtifacts({ content, workingDir, roots, types = DOCUMENT_TYPES, maxBytes = MAX_BYTES, upload, onError = () => {} }) {
+async function publishResponseArtifacts({ content, workingDir, roots, types = DOCUMENT_TYPES, maxBytes = MAX_BYTES, codePaths = false, upload, onError = () => {} }) {
   const attachments = [];
   let updated = content;
   const realRoots = [];
@@ -79,7 +93,7 @@ async function publishResponseArtifacts({ content, workingDir, roots, types = DO
   }
   if (!realRoots.length) return { content, attachments };
   const seen = new Set();
-  for (const link of localDocumentLinks(content, types)) {
+  for (const link of localDocumentLinks(content, types, { codePaths })) {
     try {
       let real = null;
       let parts = null;
@@ -88,7 +102,10 @@ async function publishResponseArtifacts({ content, workingDir, roots, types = DO
         parts = await segmentsBelow(root, real);
         if (parts) break;
       }
-      if (!real) throw new Error(`not found: ${link.path}`);
+      if (!real) {
+        if (link.code) continue;   // a path in passing, not a promised file
+        throw new Error(`not found: ${link.path}`);
+      }
       if (!parts || !parts.length || parts.some(part => part.startsWith('.'))) continue;
       if (seen.has(real)) continue;
       seen.add(real);
@@ -115,7 +132,9 @@ async function publishResponseArtifacts({ content, workingDir, roots, types = DO
       if (!id) continue;
       attachments.push({ file_id: id, filename: result.filename || relative, content_type: contentType, size: bytes.length });
       // File IDs make repeated filenames unambiguous and avoid exposing device paths.
-      updated = updated.split(link.href).join(`/v1/files/${encodeURIComponent(id)}`);
+      const fileLink = `/v1/files/${encodeURIComponent(id)}`;
+      // A path written as inline code becomes a link named after the file.
+      updated = updated.split(link.href).join(link.code ? `[${parts[parts.length - 1]}](${fileLink})` : fileLink);
     } catch (error) { onError(error); }
   }
   return { content: updated, attachments };

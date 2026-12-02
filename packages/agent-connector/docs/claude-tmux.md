@@ -74,7 +74,7 @@ tmux -u -L openagents  session "oa-<slug>", a pane per agent (@oa_key, @oa_label
 
 The web app shows only files uploaded to the server; nothing syncs the folders above. Two ways a file gets there:
 
-- **Linked in a reply.** Upstream, a final reply's Markdown links to local `.html` / `.md` files inside the agent's `workingDir` are uploaded and the links rewritten to `/v1/files/<id>` (`response-artifacts.js`). In tmux the agent works in the thread folder, so a thread reply looks there and in the workspace `shared/` folder instead (never another thread's folder), and also takes PDFs, images, CSV/TXT/JSON and Office files, up to 25 MB (`_responseArtifactOptions`).
+- **Linked in a reply.** Upstream, a final reply's Markdown links to local `.html` / `.md` files inside the agent's `workingDir` are uploaded and the links rewritten to `/v1/files/<id>` (`response-artifacts.js`). In tmux the agent works in the thread folder, so a thread reply looks there and in the workspace `shared/` folder instead (never another thread's folder), and also takes PDFs, images, CSV/TXT/JSON and Office files, up to 25 MB, and a full path written as inline code (`` `/…/thread/paper.pdf` ``), which becomes a link named after the file (`_responseArtifactOptions`).
 - **Uploaded by path.** `workspace_write_file` takes `path` (absolute, or relative to the MCP server's folder: the thread folder) instead of `content`, so an agent can share a binary file without typing its bytes.
 
 ## Turn lifecycle

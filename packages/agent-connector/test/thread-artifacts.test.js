@@ -51,6 +51,32 @@ describe('response artifacts: folders, types and size', () => {
   });
 });
 
+describe('response artifacts: full paths in inline code', () => {
+  it('delivers a path in inline code only when asked, as a link named after the file', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-code-'));
+    fs.writeFileSync(path.join(root, 'paper.pdf'), '%PDF');
+    const content = `- **Local copy:** \`${root}/paper.pdf\`\n\`\`\`\n\`${root}/paper.pdf\`\n\`\`\``;
+    const off = await publishResponseArtifacts({ content, roots: [root], types: PDF, upload: async () => assert.fail('no upload') });
+    assert.equal(off.content, content);
+    const calls = [];
+    const on = await publishResponseArtifacts({ content, roots: [root], types: PDF, codePaths: true, upload: async (n) => { calls.push(n); return { id: 'P1' }; } });
+    assert.deepEqual(calls, ['paper.pdf']);
+    assert.match(on.content, /^- \*\*Local copy:\*\* \[paper\.pdf\]\(\/v1\/files\/P1\)/);
+  });
+
+  it('leaves relative, missing and outside paths alone without an error', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-code2-'));
+    const outside = fs.mkdtempSync(path.join(os.tmpdir(), 'ra-out-'));
+    fs.writeFileSync(path.join(root, 'a.pdf'), '%PDF');
+    fs.writeFileSync(path.join(outside, 'b.pdf'), '%PDF');
+    const errors = [];
+    const content = `\`a.pdf\` \`${root}/missing.pdf\` \`${outside}/b.pdf\``;
+    const r = await publishResponseArtifacts({ content, roots: [root], types: PDF, codePaths: true, upload: async () => assert.fail('no upload'), onError: (e) => errors.push(e) });
+    assert.equal(r.content, content);
+    assert.deepEqual(errors, []);
+  });
+});
+
 describe('tmux runtime: thread replies attach files from the thread folder', () => {
   const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-art-home-'));
   process.env.OPENAGENTS_HOME = path.join(home, 'oa-home');
@@ -92,6 +118,16 @@ describe('tmux runtime: thread replies attach files from the thread folder', () 
     assert.match(content, /\[paper\]\(\/v1\/files\/id-paper\.pdf\)/);
     assert.match(content, /secret\.pdf\)/);
     assert.equal(opts.attachments.length, 2);
+  });
+
+  it('uploads a PDF cited as a full path in inline code', async () => {
+    const { a, uploads, sent } = make();
+    const st = a._thread('channel-code');
+    fs.mkdirSync(st.cwd, { recursive: true });
+    fs.writeFileSync(path.join(st.cwd, 'triangulation-paper.pdf'), '%PDF-1.7');
+    await a.sendResponse('channel-code', `- **Local copy:** \`${st.cwd}/triangulation-paper.pdf\``);
+    assert.deepEqual(uploads.map((u) => u.filename), ['triangulation-paper.pdf']);
+    assert.equal(sent[0][3], '- **Local copy:** [triangulation-paper.pdf](/v1/files/id-triangulation-paper.pdf)');
   });
 });
 

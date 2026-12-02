@@ -209,9 +209,10 @@ function withTmuxRuntime(Base) {
 
     /**
      * A reply in a thread may deliver files linked from the thread's folder
-     * (where the TUI works) or the workspace's shared/ folder: documents as
-     * upstream, plus PDFs, images and office files, up to 25 MB. Nothing is
-     * delivered from another thread's folder.
+     * (where the TUI works) or the workspace's shared/ folder, as a Markdown
+     * link or a full path in inline code: documents as upstream, plus PDFs,
+     * images and office files, up to 25 MB. Nothing is delivered from
+     * another thread's folder.
      */
     _responseArtifactOptions(channel) {
       if (this._isMain(channel)) return super._responseArtifactOptions(channel);
@@ -221,6 +222,8 @@ function withTmuxRuntime(Base) {
         roots: [cwd, path.join(this._workspaceDir(), 'shared')],
         types: RESPONSE_ARTIFACT_TYPES,
         maxBytes: RESPONSE_ARTIFACT_MAX_BYTES,
+        // Agents cite a saved file as `/full/path` more often than as a link.
+        codePaths: true,
       };
     }
 
