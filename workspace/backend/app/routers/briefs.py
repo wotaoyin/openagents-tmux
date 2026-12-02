@@ -81,7 +81,10 @@ def _is_participant(db: Session, channel: Optional[Channel], email: Optional[str
 
 def _can_edit(db: Session, workspace: Workspace, viewer: Viewer, channel: Optional[Channel],
               authorization: Optional[str]) -> bool:
-    if viewer.machine:
+    # A legacy machine credential, or an agent acting under its own identity
+    # (X-Agent-Name; permission model v1.1). The callers check that the agent
+    # can see the thread before this (can_view_channel_name).
+    if viewer.machine or viewer.kind == "agent":
         return True
     if not viewer.email:
         return False

@@ -178,6 +178,25 @@ class TestBriefWriters:
         assert r.status_code == 200, r.text
         assert r.json()["data"]["updated_by"] == "human:adam@acme.test"
 
+    def test_owned_agent_can_edit(self, client, workspace, people):
+        # An agent acting under its own identity (X-Agent-Name on the workspace
+        # token) is an "agent" principal, not a legacy machine: it was refused
+        # with "Only participants, admins, or agents can edit the brief".
+        ch = _create_thread(client, workspace, name="launch", by="mia")
+        agent = {**_tok(workspace), "X-Agent-Name": "agent-alpha"}
+        r = _get(client, workspace, ch, agent)
+        assert r.status_code == 200 and r.json()["data"]["can_edit"] is True
+        r = _put(client, workspace, ch, agent, latest_result="Done", source="openagents:agent-alpha")
+        assert r.status_code == 200, r.text
+        assert r.json()["data"]["latest_result"] == "Done"
+
+    def test_owned_agent_still_needs_access_to_the_thread(self, client, workspace, people):
+        ch = _create_thread(client, workspace, name="secret", by="mia", visibility="private")
+        agent = {**_tok(workspace), "X-Agent-Name": "agent-alpha"}
+        before = _get(client, workspace, ch, agent).status_code
+        r = _put(client, workspace, ch, agent, objective="x")
+        assert (r.status_code == 200) == (before == 200)
+
     def test_viewer_cannot_edit(self, client, workspace, people):
         ch = _create_thread(client, workspace, name="launch", by="mia")
         r = _put(client, workspace, ch, _bearer("vic", workspace), objective="x")
