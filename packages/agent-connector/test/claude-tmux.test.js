@@ -72,12 +72,46 @@ describe('claude tmux runtime: launch', () => {
 });
 
 describe('claude tmux runtime: prompts', () => {
-  it('marks pasted prompts and finds the marker again', () => {
-    const p = rt.buildPastedPrompt({ id: 'ab12', title: 'My\nthread', sender: 'Wotao', content: 'line1\r\nline2' });
-    assert.equal(p, '[OpenAgents #ab12] · thread "My thread" · from Wotao\nline1\nline2');
-    assert.equal(rt.markerIn(p), 'ab12');
-    assert.equal(rt.markerIn('typed by hand'), null);
-    assert.equal(rt.markerIn('<task-notification>'), null);
+  it('introduces the thread only when asked, and names a sender only when given', () => {
+    const full = rt.buildPastedPrompt({ intro: 'full', agentName: 'claude', title: 'My\nthread', channel: 'channel-1', sender: 'Wotao', content: 'line1\r\nline2' });
+    assert.match(full, /^\[OpenAgents\] You are the agent "claude" in the OpenAgents thread "My thread" \(channel-1\)\./);
+    assert.match(full, /\n\nFrom Wotao:\nline1\nline2$/);
+    assert.match(rt.buildPastedPrompt({ intro: 'brief', title: 'T', content: 'x' }), /^\[OpenAgents\] Reminder: .*\n\nx$/);
+    assert.equal(rt.buildPastedPrompt({ intro: null, sender: null, content: ' /clear ' }), '/clear');
+  });
+
+  it('matches a submitted prompt to the pasted text', () => {
+    const pasted = 'From Wotao:\nplease look at the build log and tell me what failed';
+    assert.equal(rt.samePrompt(pasted.replace('\n', '  \n '), pasted), true);
+    assert.equal(rt.samePrompt('something I typed by hand in the terminal', pasted), false);
+    assert.equal(rt.samePrompt('', pasted), false);
+    // Claude Code wraps pasted text in the submitted prompt.
+    assert.equal(rt.samePrompt(`\n\n<pasted_content id="0f86">\n${pasted}\n</pasted_content id="0f86">\n`, pasted), true);
+  });
+
+  it('recognises slash commands, with or without a mention', () => {
+    assert.equal(rt.slashCommandIn('/clear'), '/clear');
+    assert.equal(rt.slashCommandIn('@claude  /compact keep the API notes', 'claude'), '/compact keep the API notes');
+    assert.equal(rt.slashCommandIn('/Users/me/file.txt explain this', 'claude'), null);
+    assert.equal(rt.slashCommandIn('/clear\nand more', 'claude'), null);
+    assert.equal(rt.slashCommandIn('please /clear', 'claude'), null);
+  });
+
+  it('extracts what a slash command printed', () => {
+    const pane = [
+      '❯ earlier prompt', '⏺ answer',
+      '❯ /context', '  ⎿  Context Usage', '     47.9k/1m tokens (5%)', '',
+      '────────────', '❯ ', '────────────', '  ⏵⏵ bypass permissions on',
+    ].join('\n');
+    assert.equal(rt.slashOutput(pane, '/context'), 'Context Usage\n47.9k/1m tokens (5%)');
+    assert.equal(rt.slashOutput('❯ /clear\n' + ' '.repeat(60) + '0 tokens\n──────────\n❯ ', '/clear'), '');
+  });
+
+  it('quotes a terminal prompt and sets a UTF-8 locale', () => {
+    assert.equal(rt.terminalQuote('a\nb'), '> **Typed in the terminal:**\n> a\n> b');
+    assert.equal(rt.withUtf8Locale({}).LANG, 'en_US.UTF-8');
+    assert.equal(rt.withUtf8Locale({ LANG: 'zh_CN.UTF-8' }).LANG, 'zh_CN.UTF-8');
+    assert.equal(rt.withUtf8Locale({ LC_ALL: 'C' }).LC_ALL, 'en_US.UTF-8');
   });
 
   it('passes only new messages from others to a live session', () => {

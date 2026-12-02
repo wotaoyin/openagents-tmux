@@ -13,8 +13,6 @@ const { spawn, execFile } = require('child_process');
 /** The dedicated tmux server (`tmux -L openagents`), apart from the user's own. */
 const TMUX_SOCKET = 'openagents';
 
-const MARKER_PREFIX = '[OpenAgents #';
-
 function shortHash(s, n = 8) {
   return crypto.createHash('sha256').update(String(s)).digest('hex').slice(0, n);
 }
@@ -123,24 +121,108 @@ function oneLine(s, max = 120) {
     .replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
-function promptMarker(id) {
-  return `${MARKER_PREFIX}${id}]`;
+/**
+ * The text pasted into the TUI for one thread message. The live session
+ * remembers where it is, so the thread is introduced only when `intro` asks
+ * ('full': a new conversation or after /clear; 'brief': a reminder after a
+ * compaction), and the sender is named only when it changed (`sender` null
+ * otherwise).
+ */
+function buildPastedPrompt({ intro, agentName, title, channel, sender, content }) {
+  const parts = [];
+  const where = `the OpenAgents thread "${oneLine(title || channel, 80)}"${title && channel ? ` (${channel})` : ''}`;
+  if (intro === 'full') {
+    parts.push(`[OpenAgents] You are the agent "${oneLine(agentName, 60)}" in ${where}. This terminal is that thread's live session: `
+      + 'thread messages addressed to you are pasted here as prompts (the sender is named when it changes), and a person may also type here directly. '
+      + 'Your replies are posted to the thread automatically.');
+  } else if (intro === 'brief') {
+    parts.push(`[OpenAgents] Reminder: this terminal is the live session of ${where}; your replies are posted to the thread.`);
+  }
+  const body = String(content || '').replace(/\r\n?/g, '\n').trim();
+  parts.push(sender ? `From ${oneLine(sender, 80)}:\n${body}` : body);
+  return parts.join('\n\n');
 }
 
-/** The text pasted into the TUI for one thread message. */
-function buildPastedPrompt({ id, title, sender, content }) {
-  const head = [promptMarker(id)];
-  if (title) head.push(`thread "${oneLine(title, 80)}"`);
-  if (sender) head.push(`from ${oneLine(sender, 80)}`);
-  return `${head.join(' · ')}\n${String(content || '').replace(/\r\n?/g, '\n').trim()}`;
+/**
+ * A submitted prompt without the wrapper Claude Code puts around pasted
+ * text (`<pasted_content id="…">…</pasted_content id="…">`).
+ */
+function unwrapPasted(s) {
+  return String(s || '').replace(/<\/?pasted_content(?:\s+id="[^"]*")?\s*>/g, '').trim();
 }
 
-/** The marker id in a submitted prompt, or null for a prompt we did not paste. */
-function markerIn(prompt) {
-  const s = String(prompt || '');
-  if (!s.startsWith(MARKER_PREFIX)) return null;
-  const end = s.indexOf(']');
-  return end > MARKER_PREFIX.length ? s.slice(MARKER_PREFIX.length, end) : null;
+function normalizePrompt(s) {
+  return unwrapPasted(s).replace(/\s+/g, ' ').trim();
+}
+
+/** Is `submitted` (a UserPromptSubmit prompt) the text we pasted? */
+function samePrompt(submitted, pasted) {
+  const a = normalizePrompt(submitted);
+  const b = normalizePrompt(pasted);
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const head = Math.min(120, b.length);
+  return a.length >= 20 && b.length >= 20 && (a.startsWith(b.slice(0, head)) || b.startsWith(a.slice(0, Math.min(120, a.length))));
+}
+
+/**
+ * A thread message that is a slash command for the TUI ("/clear",
+ * "@claude /compact keep the API notes"), or null. A path such as
+ * "/Users/me/file explain this" is not a command.
+ */
+function slashCommandIn(text, agentName) {
+  let t = String(text || '').trim();
+  if (agentName) {
+    const mention = new RegExp(`^@${String(agentName).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}\\b[\\s,:]*`, 'i');
+    t = t.replace(mention, '').trim();
+  }
+  if (!t || t.includes('\n')) return null;
+  return /^\/[A-Za-z][\w:-]*(\s|$)/.test(t) ? t : null;
+}
+
+/**
+ * What a slash command printed: the lines after its echo ("❯ /context") up
+ * to the input box's rule, without the "⎿" gutter. '' when it printed
+ * nothing (or cleared the screen).
+ */
+function slashOutput(paneText, cmd) {
+  const lines = String(paneText || '').split('\n');
+  const name = String(cmd || '').trim().split(/\s/)[0];
+  let start = -1;
+  for (let i = lines.length - 1; i >= 0; i--) {
+    if (/^\s*❯\s*/.test(lines[i]) && lines[i].replace(/^\s*❯\s*/, '').startsWith(name)) { start = i; break; }
+  }
+  if (start === -1) return '';
+  const out = [];
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s*─{5,}/.test(lines[i])) break;
+    if (/^\s*[\d.,]+k? tokens\s*$/.test(lines[i])) continue;   // the right-aligned token counter
+    out.push(lines[i].replace(/^(\s*)⎿/, '$1 ').replace(/\s+$/, ''));   // keep columns
+  }
+  while (out.length && !out[0].trim()) out.shift();
+  while (out.length && !out[out.length - 1].trim()) out.pop();
+  // Re-indent to the block's own left edge.
+  const indent = Math.min(...out.filter((l) => l.trim()).map((l) => l.match(/^ */)[0].length));
+  return out.map((l) => l.slice(Number.isFinite(indent) ? indent : 0)).join('\n').slice(0, 6000);
+}
+
+/** A prompt typed in the terminal, as a quote to put above its reply. */
+function terminalQuote(prompt, max = 1500) {
+  const raw = unwrapPasted(prompt).replace(/\r\n?/g, '\n').trim();
+  const t = raw.length > max ? raw.slice(0, max) + '…' : raw;
+  return '> **Typed in the terminal:**\n' + t.split('\n').map((l) => `> ${l}`).join('\n');
+}
+
+/** A UTF-8 locale, unless one is set: a GUI-launched daemon often has none. */
+function withUtf8Locale(env) {
+  const e = { ...(env || {}) };
+  const cur = e.LC_ALL || e.LC_CTYPE || e.LANG || '';
+  if (!/utf-?8/i.test(cur)) {
+    if (e.LC_ALL) e.LC_ALL = 'en_US.UTF-8';
+    e.LANG = 'en_US.UTF-8';
+    if (e.LC_CTYPE) e.LC_CTYPE = 'en_US.UTF-8';
+  }
+  return e;
 }
 
 const MAX_NEW_MESSAGES = 30;
@@ -258,12 +340,15 @@ class Tmux {
   constructor(bin, socket = TMUX_SOCKET) {
     this.bin = bin;
     this.socket = socket;
+    // -u and a UTF-8 locale: a tmux server started from a GUI app's daemon
+    // otherwise treats the panes as non-UTF-8 and mangles anything non-ASCII.
+    this.env = withUtf8Locale(process.env);
   }
 
   run(args, { input, timeout = 10_000 } = {}) {
     return new Promise((resolve) => {
       if (input === undefined) {
-        execFile(this.bin, ['-L', this.socket, ...args], { timeout, encoding: 'utf-8' }, (err, stdout, stderr) => {
+        execFile(this.bin, ['-u', '-L', this.socket, ...args], { timeout, encoding: 'utf-8', env: this.env }, (err, stdout, stderr) => {
           resolve({ ok: !err, stdout: stdout || '', stderr: stderr || (err ? String(err.message) : '') });
         });
         return;
@@ -272,7 +357,7 @@ class Tmux {
       let stderr = '';
       let child;
       try {
-        child = spawn(this.bin, ['-L', this.socket, ...args], { stdio: ['pipe', 'pipe', 'pipe'] });
+        child = spawn(this.bin, ['-u', '-L', this.socket, ...args], { stdio: ['pipe', 'pipe', 'pipe'], env: this.env });
       } catch (e) {
         resolve({ ok: false, stdout: '', stderr: String(e.message) });
         return;
@@ -341,8 +426,12 @@ module.exports = {
   toInteractiveArgv,
   buildHookSettings,
   buildPastedPrompt,
-  promptMarker,
-  markerIn,
+  samePrompt,
+  unwrapPasted,
+  slashCommandIn,
+  slashOutput,
+  terminalQuote,
+  withUtf8Locale,
   buildNewMessagesBlock,
   toolPreview,
   interpretTranscriptRecord,
