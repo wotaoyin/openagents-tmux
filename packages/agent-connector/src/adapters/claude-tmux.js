@@ -125,6 +125,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       // in memory
       ready: false, turnActive: false, pending: null, userStopped: false, expectEnd: false,
       externalPrompt: null, partial: '', responseModel: null, title: null,
+      endTimer: null, endedAt: 0, transcriptSince: 0,
     };
     this._threads[channel] = st;
     fs.mkdirSync(st.eventsDir, { recursive: true, mode: 0o700 });
@@ -172,6 +173,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         const st = this._thread(saved.channel);
         // Assume a surviving session is ready; _ensureSession re-checks tmux.
         st.ready = true;
+        // Bring older hook settings up to date; Claude Code re-reads them.
+        if (fs.existsSync(path.join(st.spool, 'settings.json'))) this._writeHookSettings(st);
         this._log(`tmux: adopted thread ${saved.channel} (${st.sessionName})`);
       } catch {}
     }
@@ -207,9 +210,13 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     for (const name of names) {
       const file = path.join(st.eventsDir, name);
       let ev = null;
+      let at = Date.now();
+      try { at = fs.statSync(file).mtimeMs; } catch {}
       try { ev = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch {}
+      if (ev && typeof ev === 'object') ev._at = at;   // when the hook fired
       try { fs.unlinkSync(file); } catch {}
       if (!ev || typeof ev !== 'object') continue;
+      this._followSession(st, ev);
       // The transcript is written before the hook fires; read it first so
       // thinking/tool lines land before the reply.
       if (ev.hook_event_name === 'Stop') await this._drainTranscript(st);
@@ -220,6 +227,17 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   async _onHookEvent(st, ev) {
     switch (ev.hook_event_name) {
       case 'SessionStart': {
+        const justEnded = st.endedAt && Date.now() - st.endedAt < 15_000;
+        if (ev.source === 'fork' && (st.ready || justEnded) && st.sessionId && ev.session_id && ev.session_id !== st.sessionId) {
+          if (st.endTimer) { clearTimeout(st.endTimer); st.endTimer = null; }
+          // /background: Claude Code forks the live conversation into its own
+          // background session host and closes this terminal.
+          this._log(`tmux: ${st.channel} sent to the background as ${ev.session_id}`);
+          if (!(st.pending && st.pending.slash)) {
+            await this.sendStatus(st.channel, "Claude's session was sent to the background (/background). It keeps running; the next message here brings it back into this thread's terminal.");
+          }
+          st.expectEnd = true;   // the old session's SessionEnd follows
+        }
         if (ev.session_id && ev.session_id !== st.sessionId) {
           st.sessionId = ev.session_id;
           this._channelSessions[st.channel] = ev.session_id;
@@ -228,9 +246,11 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         if (ev.transcript_path && ev.transcript_path !== st.transcriptPath) {
           st.transcriptPath = ev.transcript_path;
           // Everything already in the file (a forked or resumed history) has
-          // been seen; post only what happens from here on.
+          // been seen; post only what happens from here on. The copy may still
+          // be being written, so also skip records older than now.
           try { st.transcriptOffset = fs.statSync(ev.transcript_path).size; } catch { st.transcriptOffset = 0; }
           st.partial = '';
+          st.transcriptSince = ev._at || Date.now();
         }
         st.ready = true;
         st.turnActive = false;
@@ -251,6 +271,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       }
       case 'UserPromptSubmit': {
         st.turnActive = true;
+        st.lastReplyText = null;
         const prompt = String(ev.prompt || '');
         if (st.pending && !st.pending.submitted && (st.pending.slash || rt.samePrompt(prompt, st.pending.text))) {
           // Ours. A slash command that expands into a prompt (a custom
@@ -272,6 +293,9 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       case 'Stop': {
         st.turnActive = false;
         const reply = String(ev.last_assistant_message || '').trim();
+        // Its transcript line can land just after this hook; don't post it
+        // again as thinking below the reply.
+        st.lastReplyText = reply || null;
         if (st.pending && st.pending.submitted) {
           st.pending.resolve({ reply });
         } else if (reply || st.externalPrompt) {
@@ -290,12 +314,26 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         st.turnActive = false;
         st.externalPrompt = null;
         if (ev.reason === 'clear') break;          // /clear: a SessionStart follows
+        if (ev.session_id && st.sessionId && ev.session_id !== st.sessionId) {
+          // The session this thread has moved on from (forked to the
+          // background): nothing ended for the thread.
+          st.expectEnd = false;
+          break;
+        }
         const ours = st.expectEnd || (st.pending && st.pending.slash);
         st.expectEnd = false;
         if (st.pending && !st.pending.slash) st.pending.resolve({ ended: true });
         this._log(`tmux: session ended for ${st.channel} (${ev.reason || 'unknown'})`);
+        st.endedAt = Date.now();
         if (!ours) {
-          await this.sendStatus(st.channel, `Claude's terminal session ended (${ev.reason === 'prompt_input_exit' ? '/exit' : ev.reason || 'exited'}). The next message in this thread resumes it.`);
+          // /background also ends this session, then forks it: wait a moment
+          // for that SessionStart before saying the session ended.
+          const how = ev.reason === 'prompt_input_exit' ? '/exit' : ev.reason || 'exited';
+          if (st.endTimer) clearTimeout(st.endTimer);
+          st.endTimer = setTimeout(() => {
+            st.endTimer = null;
+            this.sendStatus(st.channel, `Claude's terminal session ended (${how}). The next message in this thread resumes it.`).catch(() => {});
+          }, 3000);
         }
         break;
       }
@@ -331,6 +369,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         if (!line.trim()) continue;
         let rec;
         try { rec = JSON.parse(line); } catch { continue; }
+        if (st.transcriptSince && rec.timestamp && Date.parse(rec.timestamp) < st.transcriptSince) continue;
         for (const item of rt.interpretTranscriptRecord(rec)) await this._onTranscriptItem(st, item);
       }
       this._saveThreadState(st);
@@ -344,7 +383,10 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   async _onTranscriptItem(st, item) {
     switch (item.kind) {
       case 'model': st.responseModel = item.model; break;
-      case 'text': try { await this.sendThinking(st.channel, item.text); } catch {} break;
+      case 'text':
+        if (st.lastReplyText && item.text === st.lastReplyText) { st.lastReplyText = null; break; }
+        try { await this.sendThinking(st.channel, item.text); } catch {}
+        break;
       case 'todos': try { await this.sendTodos(st.channel, item.todos); } catch {} break;
       case 'tool':
         // Tool input is quoted CLI text: skills-mode curl calls carry the token.
@@ -361,6 +403,37 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   // ------------------------------------------------------------------
   // Session lifecycle
   // ------------------------------------------------------------------
+
+  _writeHookSettings(st) {
+    const settings = rt.buildHookSettings(this._findNodeBin(), path.join(__dirname, 'claude-tmux-hook.js'), st.eventsDir);
+    const file = path.join(st.spool, 'settings.json');
+    const tmp = `${file}.${process.pid}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(settings, null, 1), { mode: 0o600 });
+    fs.renameSync(tmp, file);
+  }
+
+  /**
+   * Follow the conversation when Claude Code continues it under a new
+   * session id without a SessionStart we saw (it moved to a background
+   * session host): later turns, resume and transcript reads use the new one.
+   */
+  _followSession(st, ev) {
+    if (!ev.session_id || ev.session_id === st.sessionId) return;
+    // SessionStart sets the id itself; a SessionEnd may be the old session's.
+    if (!['UserPromptSubmit', 'Stop', 'Notification'].includes(ev.hook_event_name)) return;
+    this._log(`tmux: ${st.channel} continued as session ${ev.session_id} (was ${st.sessionId})`);
+    st.sessionId = ev.session_id;
+    this._channelSessions[st.channel] = ev.session_id;
+    this._saveSessions();
+    if (ev.transcript_path && ev.transcript_path !== st.transcriptPath) {
+      st.transcriptPath = ev.transcript_path;
+      // The new file starts with a copy of the old history.
+      try { st.transcriptOffset = fs.statSync(ev.transcript_path).size; } catch { st.transcriptOffset = 0; }
+      st.partial = '';
+      st.transcriptSince = ev._at || Date.now();
+    }
+    this._saveThreadState(st);
+  }
 
   _attachHint(st) {
     return `agn attach ${this.agentName} ${st.slug}`;
@@ -381,6 +454,15 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         st.ready = true;
         return { ok: true, launched: false };
       }
+    }
+
+    // The conversation may be running in a Claude Code background session
+    // (/background): bring that into the terminal rather than resume a copy.
+    const bg = this._channelSessions[st.channel] ? await this._findBackgroundSession(this._channelSessions[st.channel]) : null;
+    if (bg) {
+      const r = await this._launchAttach(st, bg);
+      if (r.ok) return { ok: true, launched: true, resumed: true, attached: true };
+      return r;
     }
 
     for (let attempt = 0; attempt < 2; attempt++) {
@@ -433,12 +515,10 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       systemPromptFile, settingsFile, sessionId: newId,
       displayName: `${this.agentName} · ${st.title || channel}`.slice(0, 80),
     });
-    const nodeBin = this._findNodeBin();
-    const hookScript = path.join(__dirname, 'claude-tmux-hook.js');
     const env = rt.withUtf8Locale({ ...ClaudeAdapter._buildChildEnv(this.agentEnv || process.env), OA_TMUX_EVENTS: st.eventsDir });
     try {
       fs.writeFileSync(systemPromptFile, systemPrompt, { mode: 0o600 });
-      fs.writeFileSync(settingsFile, JSON.stringify(rt.buildHookSettings(nodeBin, hookScript), null, 1), { mode: 0o600 });
+      this._writeHookSettings(st);
       fs.writeFileSync(launchFile, rt.buildLaunchScript({ env, cwd: st.cwd, argv }), { mode: 0o700 });
       fs.chmodSync(launchFile, 0o700);
     } catch (e) {
@@ -490,6 +570,51 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       await sleep(500);
     }
     return { ok: false, error: `Claude did not become ready within ${READY_TIMEOUT_MS / 1000}s. Attach to look: ${this._attachHint(st)}` };
+  }
+
+  /** The Claude Code background session holding `sessionId`, or null. */
+  async _findBackgroundSession(sessionId) {
+    const bin = this._findClaudeBinary();
+    if (!bin || !sessionId) return null;
+    const out = await new Promise((resolve) => {
+      require('child_process').execFile(bin, ['agents', '--json'], {
+        timeout: 8000, encoding: 'utf-8', env: rt.withUtf8Locale(ClaudeAdapter._buildChildEnv(this.agentEnv || process.env)),
+      }, (err, stdout) => resolve(err ? '' : stdout));
+    });
+    try {
+      const list = JSON.parse(out || '[]');
+      return (Array.isArray(list) ? list : []).find((s) => s && s.kind === 'background' && s.sessionId === sessionId && s.id) || null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** Open a background session in the thread's tmux session (`claude attach`). */
+  async _launchAttach(st, bg) {
+    const bin = this._findClaudeBinary();
+    const launchFile = path.join(st.spool, 'launch.sh');
+    const env = rt.withUtf8Locale({ ...ClaudeAdapter._buildChildEnv(this.agentEnv || process.env), OA_TMUX_EVENTS: st.eventsDir });
+    try {
+      fs.writeFileSync(launchFile, rt.buildLaunchScript({ env, cwd: st.cwd, argv: [bin, 'attach', bg.id] }), { mode: 0o700 });
+    } catch (e) {
+      return { ok: false, error: `Could not write the launch files: ${e.message}` };
+    }
+    // Its flags were fixed when it started; don't relaunch it over a mode or
+    // model change.
+    st.spawnMode = this._effectiveMode(st.channel);
+    st.spawnModel = this.workspaceModel || null;
+    st.ready = false;
+    const started = await this._tmux.newSession(st.sessionName, st.cwd, `sh ${rt.shQuote(launchFile)}`);
+    if (!started.ok) return { ok: false, error: `tmux could not start the session: ${this._redact(started.stderr.trim())}` };
+    this._log(`tmux: attached background session ${bg.id} in ${st.sessionName}`);
+    // No SessionStart: the session is already running. Ready once the input box shows.
+    const until = Date.now() + 20_000;
+    while (Date.now() < until) {
+      if (!(await this._tmux.hasSession(st.sessionName))) return { ok: false, error: 'Could not open the background session.' };
+      if (/^\s*❯/m.test(await this._tmux.capture(st.sessionName))) { await sleep(500); st.ready = true; this._saveThreadState(st); return { ok: true }; }
+      await sleep(500);
+    }
+    return { ok: false, error: `The background session did not open within 20s. Attach to look: ${this._attachHint(st)}` };
   }
 
   /** Wait until no turn is running in the TUI and nobody is typing in it. */
@@ -604,7 +729,9 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       return;
     }
     if (ensured.launched) {
-      await this.sendStatus(msgChannel, ensured.resumed
+      await this.sendStatus(msgChannel, ensured.attached
+        ? `Brought Claude's background session back into this thread's terminal. Attach: \`${this._attachHint(st)}\``
+        : ensured.resumed
         ? `Resumed Claude's session in a live terminal for this thread. Attach: \`${this._attachHint(st)}\``
         : `Claude is running in a live terminal for this thread. Attach: \`${this._attachHint(st)}\``);
     }
@@ -637,7 +764,11 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     const delivered = await this._deliver(st, text);
     if (!delivered) {
       st.pending = null;
-      await this.sendError(msgChannel, `Could not deliver the message to Claude's terminal. Attach to check it: \`${this._attachHint(st)}\``);
+      // It was typed in; only the confirmation is missing. Don't resend it
+      // as "new" context next time.
+      st.lastDeliveredAt = Date.parse(msg.createdAt || '') || Date.now();
+      this._saveThreadState(st);
+      await this.sendError(msgChannel, `The message was typed into Claude's terminal, but the terminal never confirmed it, so its reply can't be relayed here. Attach to check it: \`${this._attachHint(st)}\``);
       return;
     }
     st.lastDeliveredAt = Date.parse(msg.createdAt || '') || Date.now();
@@ -726,7 +857,10 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     const output = alive ? rt.slashOutput(await this._tmux.capture(st.sessionName), cmd) : '';
     if (st.pending && st.pending.id === id) st.pending = null;
     const name = cmd.split(/\s/)[0];
-    const body = !alive
+    const inBackground = !alive && await this._findBackgroundSession(st.sessionId);
+    const body = inBackground
+      ? `Ran \`${name}\`: Claude's session is now in the background and keeps running. The next message here brings it back into this thread's terminal.`
+      : !alive
       ? `Ran \`${name}\` in the terminal; the session ended. The next message resumes it.`
       : output
         ? `Ran \`${name}\` in the terminal:\n\n\`\`\`\n${this._redact(output)}\n\`\`\``

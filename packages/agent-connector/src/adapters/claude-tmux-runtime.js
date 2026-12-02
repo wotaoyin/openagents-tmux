@@ -106,9 +106,13 @@ function toInteractiveArgv(cmd, { systemPromptFile, settingsFile, sessionId, dis
 
 const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd', 'Notification'];
 
-/** settings.json for --settings: only our hooks, merged with the user's own. */
-function buildHookSettings(nodeBin, hookScript) {
-  const command = `${shQuote(nodeBin)} ${shQuote(hookScript)}`;
+/**
+ * settings.json for --settings: only our hooks, merged with the user's own.
+ * The events folder is part of the command, not the environment, so hooks
+ * still report after Claude Code moves the session to a background host.
+ */
+function buildHookSettings(nodeBin, hookScript, eventsDir) {
+  const command = [nodeBin, hookScript, eventsDir].filter(Boolean).map(shQuote).join(' ');
   const hooks = {};
   for (const ev of HOOK_EVENTS) hooks[ev] = [{ hooks: [{ type: 'command', command, timeout: 10 }] }];
   return { hooks };

@@ -65,9 +65,9 @@ describe('claude tmux runtime: launch', () => {
   });
 
   it('builds hook settings for every event it needs', () => {
-    const s = rt.buildHookSettings('/n o/node', '/h.js');
+    const s = rt.buildHookSettings('/n o/node', '/h.js', '/ev dir');
     assert.deepEqual(Object.keys(s.hooks).sort(), [...rt.HOOK_EVENTS].sort());
-    assert.equal(s.hooks.Stop[0].hooks[0].command, `'/n o/node' '/h.js'`);
+    assert.equal(s.hooks.Stop[0].hooks[0].command, `'/n o/node' '/h.js' '/ev dir'`);
   });
 });
 
@@ -166,7 +166,11 @@ describe('claude tmux runtime: hook script', () => {
     const files = fs.readdirSync(dir).sort();
     assert.equal(files.length, 2);
     assert.equal(JSON.parse(fs.readFileSync(path.join(dir, files[0]), 'utf-8')).hook_event_name, 'Stop');
-    // No events dir: still exits 0.
+    // The folder as an argument works without the env var (a background session host).
+    const argDir = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-tmux-hook-arg-'));
+    execFileSync(process.execPath, [hook, argDir], { input: '{"hook_event_name":"Stop"}', env: {} });
+    assert.equal(fs.readdirSync(argDir).length, 1);
+    // No events dir at all: still exits 0.
     execFileSync(process.execPath, [hook], { input: '{}', env: {} });
   });
 });

@@ -17,6 +17,7 @@ When an agent of type `claude` runs with `OPENAGENTS_CLAUDE_RUNTIME=tmux`, every
 - **You can attach.** `agn attach <agent> [thread]` opens the TUI, where you can type, interrupt, or answer prompts.
 - **Your own turns are mirrored.** A prompt you type in the TUI is posted to the thread as a quote above Claude's reply. Turns Claude starts on its own (a finished background task) are posted as well.
 - **`/exit` is not the end.** The thread is told the session ended. The next message addressed to the agent resumes it with `--resume`.
+- **`/background` is followed.** Claude Code forks the conversation into its own background session host and closes the terminal. The adapter follows the new session id, keeps relaying the background session's hooks, and brings it back on the next message with `claude attach`. The hooks find the events folder through an argument in `settings.json` rather than the environment, because the background host does not inherit the TUI's environment. One case it can't follow: `/background` typed *inside* a reattached session drops the terminal into Claude Code's agent view, where a pasted message starts a new, unrelated background agent.
 - **Sessions outlive the daemon.** They live in a dedicated tmux server (`tmux -L openagents`), so they survive daemon and Launcher restarts. On startup the adapter adopts the sessions that are still running. Hook events written while the daemon was down are posted when it comes back.
 
 ## Enabling it
