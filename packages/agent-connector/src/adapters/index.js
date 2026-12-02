@@ -63,19 +63,6 @@ const ADAPTER_MAP = {
   kiro: KiroAdapter,
 };
 
-// The agent types that can run as one live TUI per thread, in tmux
-// (docs/claude-tmux.md), and the env var that turns it on for each.
-const TMUX_RUNTIMES = {
-  claude: { envVar: 'OPENAGENTS_CLAUDE_RUNTIME', module: './claude-tmux' },
-  codex: { envVar: 'OPENAGENTS_CODEX_RUNTIME', module: './codex-tmux' },
-};
-
-/** OPENAGENTS_<CLI>_RUNTIME=tmux in the agent's env selects the tmux adapter (Claude by default). */
-function wantsTmuxRuntime(env, type = 'claude') {
-  const rtm = TMUX_RUNTIMES[type];
-  return !!rtm && String((env && env[rtm.envVar]) || '').trim().toLowerCase() === 'tmux';
-}
-
 /**
  * Create an adapter instance for the given agent type.
  * @param {string} type - Agent type (openclaw, claude, codex, opencode, nanoclaw, cursor, hermes, gemini, kimi, aider, goose, copilot, cline, amp, mini-swe-agent, pi, deepseek, antigravity, commandcode, openworker, codebuddy, codearts, mimo-code, qoder, qoder-cn, qwen-code, kiro)
@@ -83,11 +70,9 @@ function wantsTmuxRuntime(env, type = 'claude') {
  * @returns {BaseAdapter}
  */
 function createAdapter(type, opts) {
-  // One live Claude Code / Codex TUI per thread, in tmux (docs/claude-tmux.md).
-  if (wantsTmuxRuntime(opts && opts.agentEnv, type)) {
-    const TmuxAdapter = require(TMUX_RUNTIMES[type].module);
-    return new TmuxAdapter(opts);
-  }
+  // Fork: one live Claude Code / Codex TUI per thread, in tmux (tmux-upstream.js).
+  const tmux = require('./tmux-upstream').createTmuxAdapter(type, opts);
+  if (tmux) return tmux;
   const AdapterClass = ADAPTER_MAP[type];
   if (!AdapterClass) {
     throw new Error(`Unknown agent type: ${type}. Supported: ${Object.keys(ADAPTER_MAP).join(', ')}`);
@@ -124,6 +109,6 @@ module.exports = {
   QwenCodeAdapter,
   KiroAdapter,
   createAdapter,
-  wantsTmuxRuntime,
+  wantsTmuxRuntime: require('./tmux-upstream').wantsTmuxRuntime,
   ADAPTER_MAP,
 };
