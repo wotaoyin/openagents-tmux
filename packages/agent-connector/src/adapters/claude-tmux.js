@@ -254,11 +254,36 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         channel: st.channel, title: st.title, main: st.main, cwd: st.cwd, sessionId: st.sessionId,
         transcriptPath: st.transcriptPath, lastActivity: st.lastActivity, busy: !!(st.pending || st.turnActive),
         terminal: st.sessionName,
+        others: st.main ? [] : this._othersInThread(st),
       }))));
       fs.renameSync(tmp, file);
     } catch (e) {
       this._log(`tmux: could not write the thread index: ${e.message}`, 'warn');
     }
+  }
+
+  /**
+   * The other agents on this machine with a session in the same thread
+   * folder. Their transcripts sit in the same Claude project folder, so the
+   * index says whose is whose.
+   */
+  _othersInThread(st) {
+    const safe = (v) => String(v || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+    const root = path.dirname(this._tmuxRoot);
+    const prefix = `${safe(this.workspaceId)}_`;
+    const out = [];
+    let dirs = [];
+    try { dirs = fs.readdirSync(root); } catch { return out; }
+    for (const d of dirs) {
+      if (!d.startsWith(prefix) || path.join(root, d) === this._tmuxRoot) continue;
+      try {
+        const saved = JSON.parse(fs.readFileSync(path.join(root, d, st.slug, 'state.json'), 'utf-8'));
+        if (saved.channel !== st.channel || !saved.sessionId) continue;
+        if (path.resolve(saved.cwd || '') !== path.resolve(st.cwd)) continue;
+        out.push({ agent: saved.agent || d.slice(prefix.length), sessionId: saved.sessionId, transcriptPath: saved.transcriptPath || null });
+      } catch {}
+    }
+    return out;
   }
 
   /**

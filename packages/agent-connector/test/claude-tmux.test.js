@@ -164,6 +164,8 @@ describe('claude tmux runtime: agent, workspace and main session', () => {
     ]);
     assert.ok(md.indexOf('Main session (this folder) — busy') < md.indexOf('## Old'));
     assert.match(md, /tmux -L openagents attach -t oa-claude-channel-1/);
+    const withOthers = rt.buildThreadIndex('claude', [{ channel: 'c', cwd: '/w', sessionId: 'a', terminal: 't', others: [{ agent: 'codex', sessionId: 'zzz' }] }]);
+    assert.match(withOthers, /also in this folder: agent `codex`, Claude session `zzz`/);
     assert.match(rt.workspaceClaudeMd('9ea52ab9-b275'), /^# OpenAgents workspace 9ea52ab9\n/);
   });
 });
