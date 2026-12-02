@@ -158,6 +158,16 @@ describe('claude tmux runtime: agent, workspace and main session', () => {
     assert.deepEqual(argv, ['c', '--session-id', 's', '--add-dir', '/ws']);
   });
 
+  it('finds credential skills in folders above the workspace', () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-skills-'));
+    const ws = path.join(root, 'a', 'workspaces', 'w');
+    fs.mkdirSync(ws, { recursive: true });
+    assert.deepEqual(rt.credentialSkillsAbove(ws, root), []);
+    fs.mkdirSync(path.join(root, 'a', '.claude', 'skills', 'openagents-workspace-claude'), { recursive: true });
+    fs.mkdirSync(path.join(root, 'a', '.claude', 'skills', 'my-own-skill'), { recursive: true });
+    assert.deepEqual(rt.credentialSkillsAbove(ws, root), [path.join(root, 'a', '.claude', 'skills', 'openagents-workspace-claude')]);
+  });
+
   it('writes a thread index, newest first', () => {
     const md = rt.buildThreadIndex('claude', [
       { channel: 'channel-1', title: 'Old', cwd: '/w/threads/channel-1', sessionId: 'a', lastActivity: 1000, terminal: 'oa-claude-channel-1' },

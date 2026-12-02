@@ -158,6 +158,14 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     } catch (e) {
       if (e.code !== 'EEXIST') this._log(`tmux: could not set up the workspace folder ${dir}: ${e.message}`, 'warn');
     }
+    // A credential skill above the workspace folder (e.g. an agent once ran
+    // in a parent folder in skills mode) reaches every thread session here.
+    this._warnedSkills = this._warnedSkills || new Set();
+    for (const s of rt.credentialSkillsAbove(dir, os.homedir())) {
+      if (this._warnedSkills.has(s)) continue;
+      this._warnedSkills.add(s);
+      this._log(`tmux: WARNING ${s} holds an agent's workspace credentials in a parent of the workspace folder; every thread session can load it. Remove it.`, 'warn');
+    }
     return dir;
   }
 

@@ -240,6 +240,29 @@ function terminalQuote(prompt, max = 1500) {
   return '> **Typed in the terminal:**\n' + t.split('\n').map((l) => `> ${l}`).join('\n');
 }
 
+/**
+ * OpenAgents credential skills (`.claude/skills/openagents-workspace-*`,
+ * written by the skills tool mode with an agent's token) in `dir` or a
+ * folder above it, below `stopAt` (exclusive). Claude Code loads skills from
+ * parent folders, so one there reaches every thread session beneath it.
+ */
+function credentialSkillsAbove(dir, stopAt) {
+  const p = require('path');
+  const found = [];
+  const stop = p.resolve(stopAt || '/');
+  let cur = p.resolve(dir);
+  while (cur !== stop && cur !== p.dirname(cur)) {
+    const skills = p.join(cur, '.claude', 'skills');
+    try {
+      for (const name of fs.readdirSync(skills)) {
+        if (name.startsWith('openagents-workspace')) found.push(p.join(skills, name));
+      }
+    } catch {}
+    cur = p.dirname(cur);
+  }
+  return found;
+}
+
 /** The agent's role file (ROLE.md in its own folder), or ''. */
 function readRoleFile(agentDir) {
   try {
@@ -520,6 +543,7 @@ module.exports = {
   terminalQuote,
   withUtf8Locale,
   readRoleFile,
+  credentialSkillsAbove,
   withRole,
   workspaceClaudeMd,
   buildThreadIndex,
