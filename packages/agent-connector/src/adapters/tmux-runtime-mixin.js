@@ -35,8 +35,21 @@ const { formatAttachmentsForPrompt } = require('./utils');
 const { pinnedFingerprint } = require('./decision-log');
 const { whereBinary, whichBinary } = require('../paths');
 const rt = require('./claude-tmux-runtime');
+const { DOCUMENT_TYPES } = require('./response-artifacts');
 
 const PUMP_INTERVAL_MS = 500;
+
+// What a thread reply's local links may deliver (response-artifacts.js).
+const RESPONSE_ARTIFACT_TYPES = {
+  ...DOCUMENT_TYPES,
+  '.pdf': 'application/pdf',
+  '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
+  '.csv': 'text/csv', '.txt': 'text/plain', '.json': 'application/json',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+};
+const RESPONSE_ARTIFACT_MAX_BYTES = 25 * 1024 * 1024;
 const READY_TIMEOUT_MS = 60_000;
 const SUBMIT_TIMEOUT_MS = 8_000;
 const TYPING_GRACE_S = 3;
@@ -192,6 +205,23 @@ function withTmuxRuntime(Base) {
     _threadCwd(slug, channel) {
       if (this._isMain(channel)) return this._agentDir();
       return path.join(this._workspaceDir(), 'threads', slug);
+    }
+
+    /**
+     * A reply in a thread may deliver files linked from the thread's folder
+     * (where the TUI works) or the workspace's shared/ folder: documents as
+     * upstream, plus PDFs, images and office files, up to 25 MB. Nothing is
+     * delivered from another thread's folder.
+     */
+    _responseArtifactOptions(channel) {
+      if (this._isMain(channel)) return super._responseArtifactOptions(channel);
+      const st = this._threads && this._threads[channel];
+      const cwd = (st && st.cwd) || this._threadCwd(rt.channelSlug(channel), channel);
+      return {
+        roots: [cwd, path.join(this._workspaceDir(), 'shared')],
+        types: RESPONSE_ARTIFACT_TYPES,
+        maxBytes: RESPONSE_ARTIFACT_MAX_BYTES,
+      };
     }
 
     /** Create the workspace folder's skeleton once: CLAUDE.md and shared/. */

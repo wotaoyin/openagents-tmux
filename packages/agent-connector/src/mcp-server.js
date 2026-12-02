@@ -13,6 +13,8 @@
  */
 
 const fs = require('fs');
+const os = require('os');
+const path = require('path');
 const readline = require('readline');
 const { execSync, spawn: spawnChild } = require('child_process');
 const net = require('net');
@@ -105,15 +107,18 @@ function buildToolDefs(disabledModules) {
       },
       {
         name: 'workspace_write_file',
-        description: 'Write/upload a file to shared workspace storage.',
+        description: 'Write/upload a file to shared workspace storage, attached to this thread. ' +
+          'To share a file that is on disk (a PDF, image, report you saved), pass its `path` instead of `content`. ' +
+          'A path on this machine is not viewable by people in the thread; link the returned file instead.',
         inputSchema: {
           type: 'object',
           properties: {
-            filename: { type: 'string', description: 'Filename (e.g. "report.md")' },
-            content: { type: 'string', description: 'File content (text or base64 for binary)' },
+            filename: { type: 'string', description: 'Filename (e.g. "report.md"); defaults to the name of `path`' },
+            content: { type: 'string', description: 'File content (text or base64 for binary); omit when `path` is given' },
+            path: { type: 'string', description: 'A file on disk to upload (absolute, or relative to your working folder), up to 25 MB' },
             content_type: { type: 'string', description: 'MIME type (auto-detected from filename if omitted)' },
           },
-          required: ['filename', 'content'],
+          required: [],
         },
       },
       {
@@ -664,6 +669,25 @@ function detectMime(filename) {
   return MIME_MAP[ext] || 'application/octet-stream';
 }
 
+const MAX_PATH_UPLOAD_BYTES = 25 * 1024 * 1024;
+
+/**
+ * A local file for workspace_write_file's `path`: relative paths resolve
+ * against this server's working folder (the agent's). Only a regular file
+ * up to MAX_PATH_UPLOAD_BYTES.
+ */
+function readLocalFileForUpload(p, { cwd = process.cwd(), maxBytes = MAX_PATH_UPLOAD_BYTES } = {}) {
+  const raw = String(p || '').trim();
+  if (!raw) throw new Error('path is empty');
+  const expanded = raw === '~' || raw.startsWith('~/') ? path.join(os.homedir(), raw.slice(1)) : raw;
+  const full = path.resolve(cwd, expanded);
+  let stat;
+  try { stat = fs.statSync(full); } catch { throw new Error(`No such file: ${full}`); }
+  if (!stat.isFile()) throw new Error(`Not a file: ${full}`);
+  if (stat.size > maxBytes) throw new Error(`File too large (${Math.round(stat.size / 1048576)} MB; limit ${Math.round(maxBytes / 1048576)} MB): ${full}`);
+  return { name: path.basename(full), full, bytes: fs.readFileSync(full) };
+}
+
 function isTextMime(mime) {
   return mime.startsWith('text/') || ['application/json', 'application/xml',
     'application/javascript', 'application/yaml'].includes(mime);
@@ -859,21 +883,28 @@ class McpServer {
       }
 
       case 'workspace_write_file': {
-        const mime = args.content_type || detectMime(args.filename);
+        let filename = args.filename;
         let b64;
-        if (isTextMime(mime)) {
-          b64 = Buffer.from(args.content, 'utf-8').toString('base64');
+        let mime;
+        if (args.path) {
+          const file = readLocalFileForUpload(args.path);
+          filename = filename || file.name;
+          mime = args.content_type || detectMime(filename);
+          b64 = file.bytes.toString('base64');
         } else {
-          b64 = args.content; // assume already base64
+          if (!filename) throw new Error('filename is required (or pass `path` to upload a file on disk)');
+          if (typeof args.content !== 'string') throw new Error('Pass `content`, or `path` to upload a file on disk');
+          mime = args.content_type || detectMime(filename);
+          b64 = isTextMime(mime) ? Buffer.from(args.content, 'utf-8').toString('base64') : args.content; // binary: already base64
         }
-        const result = await this.ws.uploadFile(this.workspaceId, this.token, args.filename, b64, {
+        const result = await this.ws.uploadFile(this.workspaceId, this.token, filename, b64, {
           contentType: mime,
           source: `openagents:${this.agentName}`,
           channelName: this.channelName,
           visibility: this.channelName ? 'inherit' : undefined,
         });
         const fileId = result.id || result.file_id || 'unknown';
-        return text(`File written: ${args.filename} (id: ${fileId}). Link it in your reply: [${args.filename}](/v1/files/${encodeURIComponent(fileId)})`);
+        return text(`File written: ${filename} (id: ${fileId}). Link it in your reply: [${filename}](/v1/files/${encodeURIComponent(fileId)})`);
       }
 
       case 'workspace_delete_file': {
@@ -1422,4 +1453,4 @@ function runMcpServer(opts) {
   server.start();
 }
 
-module.exports = { McpServer, runMcpServer, buildToolDefs };
+module.exports = { McpServer, runMcpServer, buildToolDefs, readLocalFileForUpload };

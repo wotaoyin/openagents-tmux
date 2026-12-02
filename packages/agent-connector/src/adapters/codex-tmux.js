@@ -65,7 +65,11 @@ class CodexTmuxAdapter extends withTmuxRuntime(CodexAdapter) {
    */
   _transcriptStartOffset() { return 0; }
 
-  /** The OpenAgents MCP server, started through a launcher that holds the token. */
+  /**
+   * The OpenAgents MCP server, started through a launcher that holds the
+   * token. It runs in the thread's folder, so a relative `path` given to
+   * workspace_write_file means the same file as in Codex's own commands.
+   */
   _writeMcpLauncher(st, channel) {
     const args = [
       'mcp-server',
@@ -83,7 +87,7 @@ class CodexTmuxAdapter extends withTmuxRuntime(CodexAdapter) {
     const requester = this.requesterEmailFor && this.requesterEmailFor(channel);
     if (requester) env.OPENAGENTS_REQUESTER_EMAIL = requester;
     const file = path.join(st.spool, 'mcp.sh');
-    fs.writeFileSync(file, rt.buildLaunchScript({ env, cwd: st.spool, argv }), { mode: 0o700 });
+    fs.writeFileSync(file, rt.buildLaunchScript({ env, cwd: st.cwd, argv }), { mode: 0o700 });
     fs.chmodSync(file, 0o700);
     return file;
   }

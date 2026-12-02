@@ -159,7 +159,8 @@ function buildPastedPrompt({ intro, agentName, title, channel, sender, content, 
     parts.push(`[OpenAgents] You are the agent "${oneLine(agentName, 60)}" in ${where}. This terminal is that thread's live session: `
       + 'thread messages addressed to you are pasted here as prompts (the sender is named when it changes), and a person may also type here directly. '
       + 'Your replies are posted to the thread automatically.'
-      + (sharedFolder ? ' Your working folder is shared with the other agents working in this thread on this machine.' : ''));
+      + (sharedFolder ? ' Your working folder is shared with the other agents working in this thread on this machine.'
+        + ' People in the thread cannot open files on this machine: a file you link in your reply from this folder (or the workspace shared/ folder) is attached to the thread, or upload it with workspace_write_file `path`.' : ''));
   } else if (intro === 'brief') {
     parts.push(`[OpenAgents] Reminder: this terminal is the live session of ${where}; your replies are posted to the thread.`);
   }

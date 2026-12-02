@@ -70,6 +70,13 @@ tmux -u -L openagents  session "oa-<slug>", a pane per agent (@oa_key, @oa_label
 
 `<slug>` is the channel name made filesystem- and tmux-safe. DM channels (`dm:human:x@y`) become `dm-<hash>`, and long names are shortened with a hash.
 
+### Files the thread can see
+
+The web app shows only files uploaded to the server; nothing syncs the folders above. Two ways a file gets there:
+
+- **Linked in a reply.** Upstream, a final reply's Markdown links to local `.html` / `.md` files inside the agent's `workingDir` are uploaded and the links rewritten to `/v1/files/<id>` (`response-artifacts.js`). In tmux the agent works in the thread folder, so a thread reply looks there and in the workspace `shared/` folder instead (never another thread's folder), and also takes PDFs, images, CSV/TXT/JSON and Office files, up to 25 MB (`_responseArtifactOptions`).
+- **Uploaded by path.** `workspace_write_file` takes `path` (absolute, or relative to the MCP server's folder: the thread folder) instead of `content`, so an agent can share a binary file without typing its bytes.
+
 ## Turn lifecycle
 
 1. **Dispatch.** `BaseAdapter._channelWorker` calls `_handleMessage(msg)` as usual. The per-thread FIFO queue and the stop generations are unchanged.
