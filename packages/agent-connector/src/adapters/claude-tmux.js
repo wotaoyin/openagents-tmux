@@ -72,12 +72,16 @@ class ClaudeTmuxAdapter extends withTmuxRuntime(ClaudeAdapter) {
 
     const settingsFile = path.join(st.spool, 'settings.json');
     const systemPromptFile = path.join(st.spool, 'system-prompt.md');
-    const { argv, systemPrompt } = rt.toInteractiveArgv(built.cmd, {
+    const { argv, systemPrompt, unknownFlags } = rt.toInteractiveArgv(built.cmd, {
       systemPromptFile, settingsFile, sessionId: crypto.randomUUID(),
       displayName: (st.main ? `${this.agentName} · main` : `${this.agentName} · ${st.title || channel}`).slice(0, 80),
       // The main session reaches the workspace folder (its threads' folders) too.
       addDirs: st.main ? [this._ensureWorkspaceDir()] : [],
     });
+    if (unknownFlags.length && !this._warnedFlags) {
+      this._warnedFlags = true;
+      this._log(`tmux: upstream's Claude command has flags the TUI runtime does not know (${unknownFlags.join(' ')}); passing them through. Classify them in claude-tmux-runtime.js.`, 'warn');
+    }
     const role = rt.readRoleFile(this._agentDir());
     const env = rt.withUtf8Locale({ ...ClaudeAdapter._buildChildEnv(this.agentEnv || process.env), OA_TMUX_EVENTS: st.eventsDir });
     fs.writeFileSync(systemPromptFile, rt.withRole(systemPrompt, role, this.agentName), { mode: 0o600 });

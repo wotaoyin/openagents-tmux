@@ -93,20 +93,36 @@ function buildLaunchScript({ env, cwd, argv }) {
  *
  * Returns { argv, systemPrompt, resumeId }.
  */
+// What upstream's headless command line (ClaudeAdapter._buildClaudeCmd) may
+// contain, sorted for the interactive TUI. Headless-only flags are dropped,
+// with how many values follow each; TUI flags are kept. A flag in neither
+// list is kept but reported, and test/tmux-upstream-contract.test.js fails on
+// it, so a flag upstream adds is classified before it reaches a live TUI.
+const HEADLESS_ONLY_FLAGS = {
+  '-p': 1, '--print': 1, '--output-format': 1, '--input-format': 1, '--verbose': 0,
+  '--include-partial-messages': 0, '--replay-user-messages': 0,
+};
+const TUI_FLAGS = new Set([
+  '--append-system-prompt', // converted to --append-system-prompt-file
+  '--allowedTools', '--disallowedTools', '--dangerously-skip-permissions', '--permission-mode',
+  '--mcp-config', '--strict-mcp-config', '--model', '--fallback-model', '--resume', '--fork-session',
+  '--add-dir', '--settings', '--session-id', '--name', '--append-system-prompt-file',
+]);
+
 function toInteractiveArgv(cmd, { systemPromptFile, settingsFile, sessionId, displayName, addDirs = [] }) {
   const [bin, ...rest] = cmd;
   const out = [bin];
+  const unknownFlags = [];
   let systemPrompt = '';
   let resumeId = null;
   let forking = false;
   for (let i = 0; i < rest.length; i++) {
     const a = rest[i];
-    if (a === '-p' || a === '--print') { i++; continue; }           // flag + prompt
-    if (a === '--output-format' || a === '--input-format') { i++; continue; }
-    if (a === '--verbose') continue;
+    if (Object.prototype.hasOwnProperty.call(HEADLESS_ONLY_FLAGS, a)) { i += HEADLESS_ONLY_FLAGS[a]; continue; }
     if (a === '--append-system-prompt') { systemPrompt = rest[++i] || ''; continue; }
     if (a === '--resume') { resumeId = rest[i + 1] || null; }
     if (a === '--fork-session') forking = true;
+    if (/^-/.test(a) && !TUI_FLAGS.has(a.split('=')[0])) unknownFlags.push(a);
     out.push(a);
   }
   if (systemPromptFile) out.push('--append-system-prompt-file', systemPromptFile);
@@ -116,7 +132,7 @@ function toInteractiveArgv(cmd, { systemPromptFile, settingsFile, sessionId, dis
   if (!resumeId && sessionId) out.push('--session-id', sessionId);
   if (displayName) out.push('--name', displayName);
   for (const d of addDirs) if (d) out.push('--add-dir', d);
-  return { argv: out, systemPrompt, resumeId: forking ? null : resumeId };
+  return { argv: out, systemPrompt, resumeId: forking ? null : resumeId, unknownFlags };
 }
 
 const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop', 'SessionEnd', 'Notification'];
@@ -659,6 +675,8 @@ class Tmux {
 }
 
 module.exports = {
+  HEADLESS_ONLY_FLAGS,
+  TUI_FLAGS,
   TMUX_SOCKET,
   HOOK_EVENTS,
   channelSlug,
