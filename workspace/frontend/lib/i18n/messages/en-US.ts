@@ -254,6 +254,7 @@ export const messages = {
 
   importSessions: {
     title: 'Import past sessions',
+    alreadyImported: 'Previously imported',
     description: 'Bring your own sessions from {device} into the workspace. Each one you pick becomes a private thread.',
     tool: 'Tool',
     search: 'Search sessions',
@@ -1754,6 +1755,22 @@ export const messages = {
     notificationsHint: 'Sounds for new messages and for mentions.',
   },
 
+  handlePrompt: {
+    title: 'Choose your OpenAgents handle',
+    description: 'Your handle is your name across OpenAgents: a short link to your profile, and how people outside your workspaces can find you. Teammates still see your display name.',
+    label: 'Handle',
+    hint: 'Use 3–28 letters, numbers or hyphens. You can change it once in the first 30 days.',
+    linkPreview: 'Your profile link: {url}',
+    makePublic: 'Make my profile page public (name, uploaded photo, handle and bio)',
+    use: 'Use @{handle}',
+    change: 'Change',
+    claim: 'Claim handle',
+    saving: 'Saving…',
+    notNow: 'Not now',
+    later: 'You can choose one any time in Settings → Profile.',
+    claimed: 'You are @{handle}.',
+    failed: 'Could not save your handle.',
+  },
   profile: {
     title: 'Profile',
     description: 'Your name and photo, shown to other members across all your workspaces.',
@@ -3314,6 +3331,9 @@ export const messages = {
     installing: 'Installing…',
     failedRetry: 'Failed · Retry',
     failedRetryHint: 'Installation failed — click to retry',
+    failedRetryReason: 'Installation failed: {reason} Click to retry.',
+    incompleteRetry: 'Incomplete · Reinstall',
+    incompleteRetryHint: 'Only SKILL.md was installed and the files this skill needs are missing. Click to reinstall.',
     installStarted: 'Installing {skill} on {agent}…',
     installFailed: 'Failed to request skill install',
     removed: '{skill} removed from {agent}',
@@ -3483,6 +3503,8 @@ export const messages = {
       'sn-md-to-html-report': 'Convert Markdown research reports to polished HTML with charts and styling',
       hypit:
         'Produce complete videos with AI agents — author, preview, review and build Hypit/SVML projects, then batch-expand them into variants',
+      'rea-video':
+        'Reverse-engineer a video shot by shot — live action, AI, 3D, code-rendered or screen capture, plus editing, sound and a remake plan',
     },
   },
 
