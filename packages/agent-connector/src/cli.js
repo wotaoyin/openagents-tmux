@@ -752,6 +752,43 @@ async function cmdLogs(connector, flags, positional) {
   }
 }
 
+/**
+ * `agn attach <agent> [thread]` — open a thread's live Claude TUI (tmux
+ * runtime, docs/claude-tmux.md). With one live session for the agent, or a
+ * thread given, attach to it; otherwise list the sessions.
+ */
+async function cmdAttach(_connector, _flags, positional) {
+  const { spawnSync } = require('child_process');
+  const fsMod = require('fs');
+  const { whereBinary } = require('./paths');
+  const rt = require('./adapters/claude-tmux-runtime');
+  const agent = positional[0];
+  const thread = positional[1];
+  const tmuxBin = whereBinary('tmux') || ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'].find((p) => fsMod.existsSync(p));
+  if (!tmuxBin) { print('tmux not found.'); process.exitCode = 1; return; }
+  const ls = spawnSync(tmuxBin, ['-L', rt.TMUX_SOCKET, 'list-sessions', '-F', '#{session_name}\t#{session_attached}\t#{pane_current_path}'], { encoding: 'utf-8' });
+  const sessions = (ls.status === 0 ? ls.stdout : '').split('\n').filter(Boolean).map((l) => {
+    const [name, attached, cwd] = l.split('\t');
+    return { name, attached: attached !== '0', cwd };
+  });
+  const prefix = agent ? rt.tmuxSessionName(agent, '') : 'oa-';
+  let matches = sessions.filter((s) => s.name.startsWith(prefix));
+  if (thread) {
+    const slug = rt.channelSlug(thread);
+    matches = matches.filter((s) => s.name === `${prefix}${slug}` || s.name === `${prefix}${thread}` || s.name.endsWith(thread));
+  }
+  if (matches.length !== 1 || !agent) {
+    if (!matches.length) { print(agent ? `No live terminal for ${agent}${thread ? ` / ${thread}` : ''}.` : 'No live agent terminals.'); return; }
+    print('Live agent terminals (agn attach <agent> <thread>):');
+    for (const s of matches) print(`  ${s.name}${s.attached ? '  (attached)' : ''}  ${s.cwd || ''}`);
+    return;
+  }
+  const env = { ...process.env };
+  delete env.TMUX;   // allow attaching from inside another tmux
+  const r = spawnSync(tmuxBin, ['-L', rt.TMUX_SOCKET, 'attach-session', '-t', `=${matches[0].name}`], { stdio: 'inherit', env });
+  process.exitCode = r.status || 0;
+}
+
 async function cmdAutostart(connector, flags) {
   const autostart = require('./autostart');
   if (flags.disable) {
@@ -1330,6 +1367,7 @@ Commands:
   models <type|agent> [--json] List the models the agent's CLI offers its signed-in account
                               (--sign-in: a type, on the device's own sign-in)
   logs [agent] [--lines N]    View daemon logs
+  attach [agent] [thread]     Open a thread's live Claude terminal (tmux runtime); lists them without args
   workspace create [name]     Create a new workspace
   workspace join <token>      Join workspace with token
   workspace list              List configured workspaces
@@ -1417,6 +1455,7 @@ async function main() {
     nodes: () => cmdNode(connector, flags, positional),    // legacy spelling
     disconnect: () => cmdDisconnect(connector, flags, positional),
     logs: () => cmdLogs(connector, flags, positional),
+    attach: () => cmdAttach(connector, flags, positional),
     autostart: () => cmdAutostart(connector, flags),
     workspace: () => cmdWorkspace(connector, flags, positional),
     env: () => cmdEnv(connector, flags, positional),

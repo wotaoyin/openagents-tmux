@@ -63,6 +63,11 @@ const ADAPTER_MAP = {
   kiro: KiroAdapter,
 };
 
+/** OPENAGENTS_CLAUDE_RUNTIME=tmux in the agent's env selects ClaudeTmuxAdapter. */
+function wantsTmuxRuntime(env) {
+  return String((env && env.OPENAGENTS_CLAUDE_RUNTIME) || '').trim().toLowerCase() === 'tmux';
+}
+
 /**
  * Create an adapter instance for the given agent type.
  * @param {string} type - Agent type (openclaw, claude, codex, opencode, nanoclaw, cursor, hermes, gemini, kimi, aider, goose, copilot, cline, amp, mini-swe-agent, pi, deepseek, antigravity, commandcode, openworker, codebuddy, codearts, mimo-code, qoder, qoder-cn, qwen-code, kiro)
@@ -70,6 +75,11 @@ const ADAPTER_MAP = {
  * @returns {BaseAdapter}
  */
 function createAdapter(type, opts) {
+  // One live Claude Code TUI per thread, in tmux (docs/claude-tmux.md).
+  if (type === 'claude' && wantsTmuxRuntime(opts && opts.agentEnv)) {
+    const ClaudeTmuxAdapter = require('./claude-tmux');
+    return new ClaudeTmuxAdapter(opts);
+  }
   const AdapterClass = ADAPTER_MAP[type];
   if (!AdapterClass) {
     throw new Error(`Unknown agent type: ${type}. Supported: ${Object.keys(ADAPTER_MAP).join(', ')}`);
@@ -106,5 +116,6 @@ module.exports = {
   QwenCodeAdapter,
   KiroAdapter,
   createAdapter,
+  wantsTmuxRuntime,
   ADAPTER_MAP,
 };

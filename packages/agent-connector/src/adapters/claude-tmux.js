@@ -1,0 +1,674 @@
+'use strict';
+
+/**
+ * ClaudeTmuxAdapter — one long-lived, interactive Claude Code TUI per thread,
+ * running in tmux, instead of a headless `claude -p` process.
+ * Selected for type `claude` by OPENAGENTS_CLAUDE_RUNTIME=tmux in the agent's
+ * env. Design and lifecycle: docs/claude-tmux.md.
+ *
+ * Reuses ClaudeAdapter for everything that does not depend on how the CLI
+ * runs: binary lookup, system prompt, tool mode (skills / MCP) and
+ * permission flags, session seeding, guest turns (still headless), control
+ * actions. What changes is delivery (paste into the TUI) and output (hook
+ * events + the session transcript instead of stdout).
+ */
+
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+const ClaudeAdapter = require('./claude');
+const { formatAttachmentsForPrompt } = require('./utils');
+const { pinnedFingerprint } = require('./decision-log');
+const { whereBinary, whichBinary } = require('../paths');
+const rt = require('./claude-tmux-runtime');
+
+const PUMP_INTERVAL_MS = 500;
+const READY_TIMEOUT_MS = 60_000;
+const SUBMIT_TIMEOUT_MS = 8_000;
+const TYPING_GRACE_S = 3;
+const TYPING_MAX_WAIT_MS = 30_000;
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+class ClaudeTmuxAdapter extends ClaudeAdapter {
+  constructor(opts) {
+    super(opts);
+    const safe = (v) => String(v || 'unknown').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 80);
+    // Own session store: these conversations live in the thread folders, not
+    // in the agent folder the headless adapter's sessions are filed under.
+    this._channelSessions = {};
+    this._sessionsFile = path.join(os.homedir(), '.openagents', 'sessions',
+      `${this.workspaceId}_${this.agentName}_tmux.json`);
+    this._loadSessions();
+    this._tmuxRoot = path.join(os.homedir(), '.openagents', 'tmux', `${safe(this.workspaceId)}_${safe(this.agentName)}`);
+    this._threads = {};        // channel → thread state (see _thread)
+    this._tmux = null;
+    this._pumpTimer = null;
+    this._pumping = false;
+    this._adopted = false;
+  }
+
+  // ------------------------------------------------------------------
+  // Setup
+  // ------------------------------------------------------------------
+
+  _findTmuxBinary() {
+    return whereBinary('tmux') || whichBinary('tmux', { allowWsl: false })
+      || ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'].find((p) => fs.existsSync(p)) || null;
+  }
+
+  preflight() {
+    if (process.platform === 'win32') {
+      return { ok: false, reason: 'runtime_missing', message: 'The Claude tmux runtime needs macOS or Linux (tmux). Remove OPENAGENTS_CLAUDE_RUNTIME=tmux to use the standard runtime.' };
+    }
+    const bin = this._findTmuxBinary();
+    if (!bin) {
+      return { ok: false, reason: 'runtime_missing', message: 'tmux not found. Install it (e.g. `brew install tmux`) or remove OPENAGENTS_CLAUDE_RUNTIME=tmux.' };
+    }
+    this._tmux = new rt.Tmux(bin);
+    return super.preflight();
+  }
+
+  async run() {
+    if (!this._tmux) {
+      const pf = this.preflight();
+      if (!pf.ok) throw new Error(pf.message);
+    }
+    this._adoptThreads();
+    this._pumpTimer = setInterval(() => { void this._pump(); }, PUMP_INTERVAL_MS);
+    try {
+      return await super.run();
+    } finally {
+      clearInterval(this._pumpTimer);
+      this._pumpTimer = null;
+    }
+  }
+
+  /**
+   * Daemon shutdown. The TUIs keep running in tmux on purpose; the next
+   * adapter adopts them and posts whatever they did in between.
+   */
+  stop() {
+    if (this._pumpTimer) { clearInterval(this._pumpTimer); this._pumpTimer = null; }
+    super.stop();
+  }
+
+  // ------------------------------------------------------------------
+  // Thread state
+  // ------------------------------------------------------------------
+
+  _threadCwd(slug) {
+    return path.join(this.workingDir || require('../paths').defaultAgentWorkdir(this.agentName), 'threads', slug);
+  }
+
+  /** The thread's state, created (and its folders made) on first use. */
+  _thread(channel) {
+    let st = this._threads[channel];
+    if (st) return st;
+    const slug = rt.channelSlug(channel);
+    const spool = path.join(this._tmuxRoot, slug);
+    st = {
+      channel, slug, spool,
+      eventsDir: path.join(spool, 'events'),
+      cwd: this._threadCwd(slug),
+      sessionName: rt.tmuxSessionName(this.agentName, slug),
+      // persisted (state.json)
+      sessionId: null, transcriptPath: null, transcriptOffset: 0,
+      lastDeliveredAt: null, spawnMode: null, spawnModel: null, pinnedHash: null, mcpConfigFile: null,
+      // in memory
+      ready: false, turnActive: false, pending: null, userStopped: false,
+      partial: '', responseModel: null, title: null,
+    };
+    this._threads[channel] = st;
+    fs.mkdirSync(st.eventsDir, { recursive: true, mode: 0o700 });
+    fs.mkdirSync(st.cwd, { recursive: true });
+    this._loadThreadState(st);
+    return st;
+  }
+
+  _loadThreadState(st) {
+    try {
+      const saved = JSON.parse(fs.readFileSync(path.join(st.spool, 'state.json'), 'utf-8'));
+      for (const k of ['sessionId', 'transcriptPath', 'transcriptOffset', 'lastDeliveredAt', 'spawnMode', 'spawnModel', 'pinnedHash', 'mcpConfigFile']) {
+        if (saved[k] !== undefined) st[k] = saved[k];
+      }
+    } catch {}
+  }
+
+  _saveThreadState(st) {
+    const data = {
+      channel: st.channel, sessionName: st.sessionName, cwd: st.cwd,
+      sessionId: st.sessionId, transcriptPath: st.transcriptPath, transcriptOffset: st.transcriptOffset,
+      lastDeliveredAt: st.lastDeliveredAt, spawnMode: st.spawnMode, spawnModel: st.spawnModel,
+      pinnedHash: st.pinnedHash, mcpConfigFile: st.mcpConfigFile,
+    };
+    try {
+      const tmp = path.join(st.spool, `.state.${process.pid}.tmp`);
+      fs.writeFileSync(tmp, JSON.stringify(data, null, 1), { mode: 0o600 });
+      fs.renameSync(tmp, path.join(st.spool, 'state.json'));
+    } catch (e) {
+      this._log(`tmux: could not save state for ${st.channel}: ${e.message}`, 'warn');
+    }
+  }
+
+  /** Pick up every thread a previous daemon left behind (live or not). */
+  _adoptThreads() {
+    if (this._adopted) return;
+    this._adopted = true;
+    let dirs = [];
+    try { dirs = fs.readdirSync(this._tmuxRoot, { withFileTypes: true }).filter((d) => d.isDirectory()); } catch { return; }
+    for (const d of dirs) {
+      try {
+        const saved = JSON.parse(fs.readFileSync(path.join(this._tmuxRoot, d.name, 'state.json'), 'utf-8'));
+        if (!saved.channel) continue;
+        const st = this._thread(saved.channel);
+        // Assume a surviving session is ready; _ensureSession re-checks tmux.
+        st.ready = true;
+        this._log(`tmux: adopted thread ${saved.channel} (${st.sessionName})`);
+      } catch {}
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Event pump: hook events + transcript → thread messages
+  // ------------------------------------------------------------------
+
+  async _pump() {
+    if (this._pumping) return;
+    this._pumping = true;
+    try {
+      for (const st of Object.values(this._threads)) {
+        try {
+          // Events first: a prompt's note (UserPromptSubmit) and a new
+          // transcript path (SessionStart) must precede the lines they explain.
+          // A Stop drains the transcript itself before posting the reply.
+          await this._drainEvents(st);
+          await this._drainTranscript(st);
+        } catch (e) {
+          this._log(`tmux: pump error for ${st.channel}: ${e.message}`, 'warn');
+        }
+      }
+    } finally {
+      this._pumping = false;
+    }
+  }
+
+  async _drainEvents(st) {
+    let names;
+    try { names = fs.readdirSync(st.eventsDir).filter((n) => n.endsWith('.json') && !n.startsWith('.')).sort(); } catch { return; }
+    for (const name of names) {
+      const file = path.join(st.eventsDir, name);
+      let ev = null;
+      try { ev = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch {}
+      try { fs.unlinkSync(file); } catch {}
+      if (!ev || typeof ev !== 'object') continue;
+      // The transcript is written before the hook fires; read it first so
+      // thinking/tool lines land before the reply.
+      if (ev.hook_event_name === 'Stop') await this._drainTranscript(st);
+      await this._onHookEvent(st, ev);
+    }
+  }
+
+  async _onHookEvent(st, ev) {
+    switch (ev.hook_event_name) {
+      case 'SessionStart': {
+        if (ev.session_id && ev.session_id !== st.sessionId) {
+          st.sessionId = ev.session_id;
+          this._channelSessions[st.channel] = ev.session_id;
+          this._saveSessions();
+        }
+        if (ev.transcript_path && ev.transcript_path !== st.transcriptPath) {
+          st.transcriptPath = ev.transcript_path;
+          // Everything already in the file (a forked or resumed history) has
+          // been seen; post only what happens from here on.
+          try { st.transcriptOffset = fs.statSync(ev.transcript_path).size; } catch { st.transcriptOffset = 0; }
+          st.partial = '';
+        }
+        st.ready = true;
+        st.turnActive = false;
+        this._saveThreadState(st);
+        this._log(`tmux: session ${ev.source || 'start'} for ${st.channel} (${st.sessionId})`);
+        break;
+      }
+      case 'UserPromptSubmit': {
+        st.turnActive = true;
+        const marker = rt.markerIn(ev.prompt);
+        if (st.pending && marker === st.pending.id) {
+          st.pending.submitted = true;
+        } else if (!marker) {
+          const prompt = String(ev.prompt || '');
+          const note = prompt.startsWith('<task-notification>')
+            ? 'Background task finished — Claude is continuing in the terminal.'
+            : this._redact(`Typed in the terminal: ${rt.oneLine(prompt, 300)}`);
+          await this.sendStatus(st.channel, note);
+        }
+        break;
+      }
+      case 'Stop': {
+        st.turnActive = false;
+        const reply = String(ev.last_assistant_message || '').trim();
+        if (st.pending && st.pending.submitted) {
+          st.pending.resolve({ reply });
+        } else if (reply) {
+          // A turn we did not start (typed in the terminal, or a background
+          // task reporting back): its answer belongs in the thread too.
+          try { await this.sendResponse(st.channel, reply, { model: st.responseModel || undefined }); } catch {}
+        }
+        break;
+      }
+      case 'SessionEnd': {
+        st.ready = false;
+        st.turnActive = false;
+        if (st.pending) st.pending.resolve({ ended: true });
+        this._log(`tmux: session ended for ${st.channel} (${ev.reason || 'unknown'})`);
+        break;
+      }
+      case 'Notification': {
+        const text = String(ev.message || '');
+        if (ev.notification_type === 'permission_prompt' || /permission/i.test(text)) {
+          await this.sendStatus(st.channel,
+            `Claude is waiting for input in the terminal: ${rt.oneLine(text, 200)} — attach with \`agn attach ${this.agentName} ${st.slug}\``);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+  }
+
+  async _drainTranscript(st) {
+    if (!st.transcriptPath) return;
+    let fd;
+    try {
+      const size = fs.statSync(st.transcriptPath).size;
+      if (size < st.transcriptOffset) { st.transcriptOffset = 0; st.partial = ''; }   // rewritten
+      if (size === st.transcriptOffset) return;
+      fd = fs.openSync(st.transcriptPath, 'r');
+      const len = Math.min(size - st.transcriptOffset, 4 * 1024 * 1024);
+      const buf = Buffer.alloc(len);
+      fs.readSync(fd, buf, 0, len, st.transcriptOffset);
+      st.transcriptOffset += len;
+      const text = st.partial + buf.toString('utf-8');
+      const lines = text.split('\n');
+      st.partial = lines.pop();
+      for (const line of lines) {
+        if (!line.trim()) continue;
+        let rec;
+        try { rec = JSON.parse(line); } catch { continue; }
+        for (const item of rt.interpretTranscriptRecord(rec)) await this._onTranscriptItem(st, item);
+      }
+      this._saveThreadState(st);
+    } catch (e) {
+      if (e.code !== 'ENOENT') this._log(`tmux: transcript read failed for ${st.channel}: ${e.message}`, 'warn');
+    } finally {
+      if (fd !== undefined) try { fs.closeSync(fd); } catch {}
+    }
+  }
+
+  async _onTranscriptItem(st, item) {
+    switch (item.kind) {
+      case 'model': st.responseModel = item.model; break;
+      case 'text': try { await this.sendThinking(st.channel, item.text); } catch {} break;
+      case 'todos': try { await this.sendTodos(st.channel, item.todos); } catch {} break;
+      case 'tool':
+        // Tool input is quoted CLI text: skills-mode curl calls carry the token.
+        try { await this.sendStatus(st.channel, this._redact(`${item.name} › ${item.preview}`)); } catch {}
+        break;
+      case 'interrupt':
+        st.turnActive = false;
+        if (st.pending) st.pending.resolve({ interrupted: true });
+        break;
+      default: break;
+    }
+  }
+
+  // ------------------------------------------------------------------
+  // Session lifecycle
+  // ------------------------------------------------------------------
+
+  _attachHint(st) {
+    return `agn attach ${this.agentName} ${st.slug}`;
+  }
+
+  /** Make sure the thread has a live, ready TUI. Returns { ok, launched, error }. */
+  async _ensureSession(st, { browserEnabled, glossary, pinnedHash, freshContentRef }) {
+    const alive = await this._tmux.hasSession(st.sessionName);
+    if (alive) {
+      const modeStale = st.spawnMode && st.spawnMode !== this._effectiveMode(st.channel);
+      const modelStale = (st.spawnModel || null) !== (this.workspaceModel || null) && st.spawnMode !== null;
+      if ((modeStale || modelStale) && !st.turnActive) {
+        this._log(`tmux: ${modeStale ? 'mode' : 'model'} changed for ${st.channel} — relaunching with resume`);
+        await this._tmux.killSession(st.sessionName);
+        st.ready = false;
+      } else {
+        st.ready = true;
+        return { ok: true, launched: false };
+      }
+    }
+
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const resuming = !!this._channelSessions[st.channel];
+      const r = await this._launch(st, { browserEnabled, glossary, pinnedHash });
+      if (r.ok) return { ok: true, launched: true, resumed: resuming };
+      if (attempt === 0 && resuming && r.diedEarly) {
+        // The conversation could not be resumed: start over with a recap.
+        this._log(`tmux: resume failed for ${st.channel}; starting fresh`);
+        this._channelSessions[st.channel] = null;
+        this._saveSessions();
+        st.sessionId = null;
+        try {
+          await this.sendStatus(st.channel, 'Claude session could not be resumed. Starting a fresh one from the thread recap.');
+          const recap = await this._buildChannelRecap(st.channel, freshContentRef.trigger, freshContentRef.msg);
+          if (recap) freshContentRef.prefix = recap;
+        } catch {}
+        continue;
+      }
+      return r;
+    }
+    return { ok: false, error: 'Claude did not start.' };
+  }
+
+  async _launch(st, { browserEnabled, glossary, pinnedHash }) {
+    const channel = st.channel;
+    st.ready = false;
+    st.turnActive = false;
+
+    // Build exactly what the headless adapter would run, in the thread folder.
+    let built;
+    const savedWorkdir = this.workingDir;
+    try {
+      this.workingDir = st.cwd;
+      built = this._buildClaudeCmd('', channel, { browserEnabled, glossary });
+    } catch (e) {
+      return { ok: false, error: e.message };
+    } finally {
+      this.workingDir = savedWorkdir;
+    }
+
+    const newId = crypto.randomUUID();
+    const settingsFile = path.join(st.spool, 'settings.json');
+    const systemPromptFile = path.join(st.spool, 'system-prompt.md');
+    const launchFile = path.join(st.spool, 'launch.sh');
+    const { argv, systemPrompt } = rt.toInteractiveArgv(built.cmd, {
+      systemPromptFile, settingsFile, sessionId: newId,
+      displayName: `${this.agentName} · ${st.title || channel}`.slice(0, 80),
+    });
+    const nodeBin = this._findNodeBin();
+    const hookScript = path.join(__dirname, 'claude-tmux-hook.js');
+    const env = { ...ClaudeAdapter._buildChildEnv(this.agentEnv || process.env), OA_TMUX_EVENTS: st.eventsDir };
+    try {
+      fs.writeFileSync(systemPromptFile, systemPrompt, { mode: 0o600 });
+      fs.writeFileSync(settingsFile, JSON.stringify(rt.buildHookSettings(nodeBin, hookScript), null, 1), { mode: 0o600 });
+      fs.writeFileSync(launchFile, rt.buildLaunchScript({ env, cwd: st.cwd, argv }), { mode: 0o700 });
+      fs.chmodSync(launchFile, 0o700);
+    } catch (e) {
+      return { ok: false, error: `Could not write the launch files: ${e.message}` };
+    }
+    if (st.mcpConfigFile && st.mcpConfigFile !== built.mcpConfigFile) { try { fs.unlinkSync(st.mcpConfigFile); } catch {} }
+    st.mcpConfigFile = built.mcpConfigFile || null;
+    st.spawnMode = this._effectiveMode(channel);
+    st.spawnModel = this.workspaceModel || null;
+    st.pinnedHash = pinnedHash;
+    this._saveThreadState(st);
+
+    const started = await this._tmux.newSession(st.sessionName, st.cwd, `sh ${rt.shQuote(launchFile)}`);
+    if (!started.ok) return { ok: false, error: `tmux could not start the session: ${this._redact(started.stderr.trim())}` };
+    this._log(`tmux: launched ${st.sessionName} in ${st.cwd}`);
+
+    // Wait for SessionStart; answer the trust screen for our own folder.
+    const deadline = Date.now() + READY_TIMEOUT_MS;
+    let trusted = false;
+    let reportedScreen = false;
+    const startedAt = Date.now();
+    while (Date.now() < deadline) {
+      await this._pump();
+      if (st.ready) return { ok: true };
+      if (!(await this._tmux.hasSession(st.sessionName))) {
+        return { ok: false, diedEarly: true, error: 'Claude exited during startup.' };
+      }
+      const pane = await this._tmux.capture(st.sessionName);
+      // st.cwd is always a folder this adapter created under threads/, so
+      // trusting it trusts nothing the user put there.
+      if (!trusted && rt.isTrustPrompt(pane)) {
+        // Enter on the default answer ("No, exit") quits Claude, so move to
+        // "Yes" and confirm the cursor is there before pressing Enter.
+        await sleep(500);
+        for (let i = 0; i < 6 && !trusted; i++) {
+          if (rt.trustCursorOnYes(await this._tmux.capture(st.sessionName))) {
+            this._log(`tmux: trusting connector-created folder ${st.cwd}`);
+            await this._tmux.sendKeys(st.sessionName, 'Enter');
+            trusted = true;
+          } else {
+            await this._tmux.sendKeys(st.sessionName, 'Down');
+            await sleep(400);
+          }
+        }
+      } else if (!reportedScreen && Date.now() - startedAt > 15_000) {
+        reportedScreen = true;
+        await this.sendStatus(channel, `Claude is waiting at a startup screen. Attach to answer it: \`${this._attachHint(st)}\``);
+      }
+      await sleep(500);
+    }
+    return { ok: false, error: `Claude did not become ready within ${READY_TIMEOUT_MS / 1000}s. Attach to look: ${this._attachHint(st)}` };
+  }
+
+  /** Wait until no turn is running in the TUI and nobody is typing in it. */
+  async _waitForIdle(st) {
+    let busySince = Date.now();
+    let notedBusy = false;
+    while (st.turnActive) {
+      if (!notedBusy && Date.now() - busySince > 2000) {
+        notedBusy = true;
+        await this.sendStatus(st.channel, 'Waiting for the turn running in the terminal to finish.');
+      }
+      if (!(await this._tmux.hasSession(st.sessionName))) { st.turnActive = false; break; }
+      // Safety net for a missed Stop: the TUI shows "esc to interrupt" only while busy.
+      const pane = await this._tmux.capture(st.sessionName);
+      if (!/esc to interrupt/i.test(pane)) {
+        if (Date.now() - busySince > 10_000) { st.turnActive = false; break; }
+      } else {
+        busySince = Date.now();
+      }
+      await sleep(1000);
+    }
+    const until = Date.now() + TYPING_MAX_WAIT_MS;
+    while (Date.now() < until) {
+      const idle = await this._tmux.secondsSinceClientInput(st.sessionName);
+      if (idle === null || idle >= TYPING_GRACE_S) break;
+      await sleep(1000);
+    }
+  }
+
+  /** Paste the prompt and press Enter until Claude reports it submitted. */
+  async _deliver(st, id, text) {
+    const pasted = await this._tmux.paste(st.sessionName, text);
+    if (!pasted.ok) return false;
+    await sleep(300);
+    for (let i = 0; i < 3; i++) {
+      await this._tmux.sendKeys(st.sessionName, 'Enter');
+      const until = Date.now() + SUBMIT_TIMEOUT_MS;
+      while (Date.now() < until) {
+        await this._pump();
+        if (st.pending && st.pending.submitted) return true;
+        await sleep(250);
+      }
+    }
+    return false;
+  }
+
+  // ------------------------------------------------------------------
+  // Turns
+  // ------------------------------------------------------------------
+
+  /** Live sessions get only what they have not seen; fresh ones the usual excerpt. */
+  async _applyThreadHistory(channel, msg) {
+    if (!channel || channel.startsWith('dm:') || !msg.messageId || msg._threadHistoryApplied) return;
+    if (!this._channelSessions[channel] || this._effectiveMode(channel) === 'guest') {
+      return super._applyThreadHistory(channel, msg);
+    }
+    if (typeof this.client?.getRecentMessages !== 'function') return;
+    const st = this._thread(channel);
+    try {
+      const messages = await this.client.getRecentMessages(this.workspaceId, channel, this.token, 100, {
+        before: msg.messageId, timeout: 5000, throwOnError: true,
+      });
+      const block = rt.buildNewMessagesBlock(messages, channel, msg, {
+        sinceMs: st.lastDeliveredAt ? Number(st.lastDeliveredAt) : NaN, selfName: this.agentName,
+      });
+      msg._threadHistoryApplied = true;
+      if (!block) return;
+      if (msg.originalContent === undefined) msg.originalContent = msg.content;
+      msg.content = block + (msg.content || '');
+    } catch (e) {
+      this._log(`Recent thread history unavailable for ${channel}: ${e.message}`);
+    }
+  }
+
+  async _handleMessage(msg) {
+    const msgChannel = msg.sessionId || this.channelName;
+    // A guest never types into the owner's live session: headless, read-only.
+    if (this._effectiveMode(msgChannel) === 'guest') return super._handleMessage(msg);
+
+    let content = (msg.content || '').trim();
+    const attText = formatAttachmentsForPrompt(msg.attachments || [], this.toolMode);
+    if (attText) content = content ? content + attText : attText.trim();
+    if (!content) return;
+
+    this._stoppingChannels.delete(msgChannel);
+    const st = this._thread(msgChannel);
+    st.userStopped = false;
+    const sender = msg.senderDisplayName || msg.senderName || msg.senderType || 'user';
+    this._log(`tmux: message from ${sender} in ${msgChannel}: ${content.slice(0, 80)}...`);
+
+    const [glossary, browserEnabled] = await Promise.all([
+      this._fetchGlossary(msgChannel),
+      this.getBrowserEnabled(),
+      this._prepareSession(msgChannel, content),
+      this.sendStatus(msgChannel, 'thinking...'),
+    ]);
+    if (!st.title) {
+      try { st.title = (await this.client.getSession(this.workspaceId, msgChannel, this.token)).title || null; } catch {}
+    }
+    const pinnedHash = glossary.error ? null
+      : pinnedFingerprint([{ entryId: glossary.entryId, content: glossary.content }]);
+    const glossaryOpt = (glossary.available && glossary.state === 'found' && glossary.content)
+      ? { enabled: true, entryId: glossary.entryId, content: glossary.content, scope: glossary.scope || 'channel' }
+      : null;
+
+    if (await this._bailOnStopDuringTurn(msgChannel)) return;
+
+    const freshRef = { msg, trigger: String(msg.originalContent ?? msg.content ?? '').trim(), prefix: null };
+    const ensured = await this._ensureSession(st, { browserEnabled, glossary: glossaryOpt, pinnedHash, freshContentRef: freshRef });
+    if (!ensured.ok) {
+      await this.sendError(msgChannel, ensured.error || 'Claude did not start.');
+      return;
+    }
+    if (ensured.launched) {
+      await this.sendStatus(msgChannel, `Claude is running in a live terminal for this thread. Attach: \`${this._attachHint(st)}\``);
+    }
+
+    let turnContent = freshRef.prefix ? `${freshRef.prefix}\n\n---\n\n${content}` : content;
+    if (!ensured.launched && pinnedHash !== null && st.pinnedHash !== pinnedHash) {
+      const update = this._pinnedUpdatePreamble(msgChannel, glossaryOpt);
+      if (update) turnContent = `${update}\n\n---\n\n${turnContent}`;
+      st.pinnedHash = pinnedHash;
+    }
+
+    await this._waitForIdle(st);
+    if (await this._bailOnStopDuringTurn(msgChannel)) return;
+
+    const id = (msg.messageId ? String(msg.messageId).replace(/[^A-Za-z0-9]/g, '').slice(-8) : '') || crypto.randomBytes(4).toString('hex');
+    const text = rt.buildPastedPrompt({ id, title: st.title, sender, content: turnContent });
+    let resolveTurn;
+    const outcome = new Promise((r) => { resolveTurn = r; });
+    st.pending = { id, submitted: false, resolve: (v) => { if (st.pending && st.pending.id === id) st.pending = null; resolveTurn(v); } };
+
+    const delivered = await this._deliver(st, id, text);
+    if (!delivered) {
+      st.pending = null;
+      await this.sendError(msgChannel, `Could not deliver the message to Claude's terminal. Attach to check it: \`${this._attachHint(st)}\``);
+      return;
+    }
+    st.lastDeliveredAt = Date.parse(msg.createdAt || '') || Date.now();
+    this._saveThreadState(st);
+
+    // Wait for the turn to end, watching for the session going away.
+    const watch = setInterval(async () => {
+      if (st.pending && !(await this._tmux.hasSession(st.sessionName))) st.pending.resolve({ ended: true });
+    }, 3000);
+    let result;
+    try { result = await outcome; } finally { clearInterval(watch); }
+
+    if (result.interrupted) {
+      if (st.userStopped || this._stoppingChannels.has(msgChannel)) {
+        await this._finishUserStop(msgChannel);
+      } else {
+        try { await this.sendResponse(msgChannel, 'Interrupted in the terminal.', { statusKind: 'error' }); } catch {}
+      }
+      return;
+    }
+    if (result.ended) {
+      st.ready = false;
+      await this.sendError(msgChannel, 'The Claude session ended before replying. Send another message to start it again.');
+      return;
+    }
+
+    const savedWorkdir = this.workingDir;
+    let finalResponse;
+    try {
+      this.workingDir = st.cwd;   // plan mode reads the plan from the thread folder
+      finalResponse = this._composeFinalResponse({ lastResponseText: result.reply ? [result.reply] : [] });
+    } finally {
+      this.workingDir = savedWorkdir;
+    }
+    try {
+      await this.sendResponse(msgChannel, finalResponse || 'Done (no text reply).', { model: st.responseModel || undefined });
+    } catch {}
+    await this._queueTodoNudge(msgChannel, msg);
+  }
+
+  // ------------------------------------------------------------------
+  // Controls
+  // ------------------------------------------------------------------
+
+  _channelsWithWork() {
+    const live = Object.values(this._threads).filter((st) => st.pending || st.turnActive).map((st) => st.channel);
+    return [...new Set([...super._channelsWithWork(), ...live])];
+  }
+
+  /** Stop = Esc in the TUI. The session stays; only the turn ends. */
+  async _stopChannelWork(channel) {
+    const st = this._threads[channel];
+    if (!st || !(st.pending || st.turnActive)) return super._stopChannelWork(channel);
+    st.userStopped = true;
+    this._log(`tmux: interrupting ${st.sessionName}`);
+    await this._tmux.sendKeys(st.sessionName, 'Escape');
+    const until = Date.now() + 5000;
+    while (Date.now() < until && (st.pending || st.turnActive)) {
+      await this._pump();
+      await sleep(250);
+    }
+    if (st.pending) st.pending.resolve({ interrupted: true });
+    st.turnActive = false;
+    return 'stopped';
+  }
+
+  async _onControlAction(action, payload) {
+    if (action === 'restart') {
+      const channel = payload && typeof payload === 'object' ? payload.channel : null;
+      const targets = channel ? [this._threads[channel]].filter(Boolean) : Object.values(this._threads);
+      for (const st of targets) {
+        await this._tmux.killSession(st.sessionName);
+        st.ready = false; st.turnActive = false; st.sessionId = null; st.transcriptPath = null;
+        st.transcriptOffset = 0; st.lastDeliveredAt = null;
+        this._saveThreadState(st);
+        this._log(`tmux: restart killed ${st.sessionName}`);
+      }
+    }
+    return super._onControlAction(action, payload);
+  }
+}
+
+module.exports = ClaudeTmuxAdapter;
