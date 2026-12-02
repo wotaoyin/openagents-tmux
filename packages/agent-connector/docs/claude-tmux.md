@@ -13,9 +13,13 @@ When an agent of type `claude` runs with `OPENAGENTS_CLAUDE_RUNTIME=tmux`, every
 - **A main session per agent.** The agent's DM conversation is its main session. It runs in the agent's folder, with the workspace folder added through `--add-dir`. `THREADS.md` lists the agent's thread sessions (folder, Claude session, transcript, last activity, busy) so the main session can read them for workspace-level work. It acts in a thread only by posting there, never by editing thread files or typing into another terminal.
 - **Roles.** `ROLE.md` in the agent's folder is appended to the system prompt of all the agent's sessions, at launch.
 - **No exclusive assignment.** Each (agent, thread) pair already has its own conversation and folder, so threads don't mix. An agent works in several threads at once, one turn at a time per thread.
-- **Idle reaping.** A TUI idle for `OPENAGENTS_TMUX_IDLE_HOURS` (default 12) is closed with `/exit`. So are the least recently active idle ones beyond `OPENAGENTS_TMUX_MAX_LIVE` (default 0, no cap). A TUI is never closed mid-turn, with background tasks running, or with someone attached. The next message resumes it.
-- **`agn attach` with no arguments** lists live terminals with their thread, busy or idle, queued messages and last activity.
-- **Many agents, many threads.** It's OpenAgents' usual many-to-many model: each agent can be in any number of threads, and each thread can have any number of agents. Each (agent, thread) pair gets its own TUI, named `oa-<agent>-<thread>`. For several Claude TUIs in one thread, add several Claude agents (e.g. `claude-architect`, `claude-worker-1`) to it.
+- **Idle reaping.** A TUI idle for `OPENAGENTS_TMUX_IDLE_HOURS` (default 1) is closed with `/exit`. So are the least recently active idle ones beyond `OPENAGENTS_TMUX_MAX_LIVE` (default 0, no cap). A TUI is never closed mid-turn, with background tasks running, or with someone attached. The next message resumes it.
+- **`agn attach`:**
+  - with no arguments, lists each thread's session, its agents, and whether each is busy or idle, with queued messages and last activity;
+  - `agn attach <thread>` opens the whole team;
+  - `agn attach <agent> <thread>` opens it with that agent's pane selected;
+  - `agn attach <agent>` opens the agent's main session.
+- **Many agents, many threads.** It's OpenAgents' usual many-to-many model: each agent can be in any number of threads, and each thread can have any number of agents. Each (agent, thread) pair gets its own TUI. In tmux, a thread is one session, `oa-<thread>`, with one pane per agent, tiled and labelled with the agent's name on the pane border; the window carries the thread's title. Agents' main sessions share `oa-main`. Panes are found again by an `@oa_key` tag (workspace/agent/channel), so the layout survives daemon restarts. For several Claude TUIs in one thread, add several Claude agents (e.g. `claude-architect`, `claude-worker-1`) to it.
 - **No credential skills above the workspace.** Claude Code also loads skills from `.claude/skills` in *parent* folders. An `openagents-workspace-<agent>` skill there, left by an agent that once ran in that folder in skills mode, would expose that agent's token to every thread session below. The adapter logs a warning when it finds one between your home folder and the workspace folder. Note that `~/OpenAgents` and `~/openagents` are the same folder on macOS.
 - **Workspace tools come through MCP.** Skills mode writes the agent's token and identity into `.claude/skills/` of its working folder, where another agent's Claude in the shared folder could use it. So this runtime always uses the MCP tool mode, which passes them in with `--mcp-config` from outside the folder.
 - **Messages are typed in.** Thread messages addressed to the agent are pasted into the TUI as a normal prompt, followed by Enter. You can watch exactly what the agent receives. There is no per-message header: the thread is introduced once, and the sender is named only when it changes.
@@ -59,7 +63,8 @@ The agent's type, catalog entry and server record are unchanged. `createAdapter(
   system-prompt.md  OpenAgents system prompt (--append-system-prompt-file)
   settings.json     hooks only (--settings); merged with the user's own settings
   events/           one JSON file per hook call, written by claude-tmux-hook.js
-tmux -u -L openagents  session "oa-<agent>-<slug>" (UTF-8 forced: a GUI-launched daemon often has no locale)
+tmux -u -L openagents  session "oa-<slug>", a pane per agent (@oa_key, @oa_label); "oa-main" for main sessions
+                       (UTF-8 forced: a GUI-launched daemon often has no locale)
 ```
 
 `<slug>` is the channel name made filesystem- and tmux-safe. DM channels (`dm:human:x@y`) become `dm-<hash>`, and long names are shortened with a hash.

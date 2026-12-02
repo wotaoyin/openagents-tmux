@@ -753,64 +753,79 @@ async function cmdLogs(connector, flags, positional) {
 }
 
 /**
- * `agn attach <agent> [thread]` — open a thread's live Claude TUI (tmux
- * runtime, docs/claude-tmux.md). With one live session for the agent, or a
- * thread given, attach to it; otherwise list the sessions.
+ * `agn attach` — the live agent terminals (Claude tmux runtime,
+ * docs/claude-tmux.md). Each thread has one tmux session with a pane per
+ * agent; agents' main (DM) sessions share `oa-main`.
+ *   agn attach                    list threads, their agents and what they're doing
+ *   agn attach <thread>           open a thread's session (its whole team)
+ *   agn attach <agent> <thread>   open it with that agent's pane selected
+ *   agn attach <agent>            open the agent's main session
  */
 async function cmdAttach(_connector, _flags, positional) {
   const { spawnSync } = require('child_process');
   const fsMod = require('fs');
+  const pathMod = require('path');
   const { whereBinary } = require('./paths');
   const rt = require('./adapters/claude-tmux-runtime');
-  const agent = positional[0];
-  const thread = positional[1];
   const tmuxBin = whereBinary('tmux') || ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'].find((p) => fsMod.existsSync(p));
   if (!tmuxBin) { print('tmux not found.'); process.exitCode = 1; return; }
-  const ls = spawnSync(tmuxBin, ['-L', rt.TMUX_SOCKET, 'list-sessions', '-F', '#{session_name}\t#{session_attached}\t#{pane_current_path}'], { encoding: 'utf-8' });
-  const sessions = (ls.status === 0 ? ls.stdout : '').split('\n').filter(Boolean).map((l) => {
-    const [name, attached, cwd] = l.split('\t');
-    return { name, attached: attached !== '0', cwd };
-  });
-  const prefix = agent ? rt.tmuxSessionName(agent, '') : 'oa-';
-  let matches = sessions.filter((s) => s.name.startsWith(prefix));
-  if (thread) {
-    const slug = rt.channelSlug(thread);
-    matches = matches.filter((s) => s.name === `${prefix}${slug}` || s.name === `${prefix}${thread}` || s.name.endsWith(thread));
+  const tmux = (...args) => spawnSync(tmuxBin, ['-u', '-L', rt.TMUX_SOCKET, ...args], { encoding: 'utf-8' });
+
+  // Live panes, by their @oa_key tag.
+  const panes = {};
+  const lp = tmux('list-panes', '-a', '-F', '#{pane_id}\t#{@oa_key}\t#{session_name}\t#{session_attached}');
+  for (const line of (lp.status === 0 ? lp.stdout : '').split('\n')) {
+    const [id, key, session, attached] = line.split('\t');
+    if (id && key) panes[key] = { id, session, attached: attached !== '0' };
   }
-  if (matches.length !== 1 || !agent) {
-    if (!matches.length) { print(agent ? `No live terminal for ${agent}${thread ? ` / ${thread}` : ''}.` : 'No live agent terminals.'); return; }
-    // What each terminal is doing, from the adapter's saved thread state.
-    const pathMod = require('path');
-    const states = {};
-    const root = pathMod.join(require('os').homedir(), '.openagents', 'tmux');
-    try {
-      for (const ag of fsMod.readdirSync(root)) {
-        for (const th of fsMod.readdirSync(pathMod.join(root, ag))) {
-          try {
-            const st = JSON.parse(fsMod.readFileSync(pathMod.join(root, ag, th, 'state.json'), 'utf-8'));
-            if (st.sessionName) states[st.sessionName] = st;
-          } catch {}
-        }
+  // What the adapters know about each (agent, thread).
+  const states = [];
+  const root = pathMod.join(require('os').homedir(), '.openagents', 'tmux');
+  try {
+    for (const ag of fsMod.readdirSync(root)) {
+      for (const th of fsMod.readdirSync(pathMod.join(root, ag))) {
+        try {
+          const st = JSON.parse(fsMod.readFileSync(pathMod.join(root, ag, th, 'state.json'), 'utf-8'));
+          if (st.paneKey && st.group) states.push({ ...st, slug: st.slug || th, live: panes[st.paneKey] || null });
+        } catch {}
       }
-    } catch {}
-    const ago = (ms) => {
-      if (!ms) return '';
-      const m = Math.round((Date.now() - ms) / 60000);
-      return m < 60 ? `${m}m ago` : m < 2880 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
-    };
-    print('Live agent terminals (agn attach <agent> <thread>):');
-    for (const s of matches) {
-      const st = states[s.name] || {};
-      const what = st.main ? 'main session' : (st.title ? `"${st.title}"` : '');
-      const state = st.busy ? `busy${st.queued ? `, ${st.queued} queued` : ''}` : 'idle';
-      print(`  ${s.name}  ${what}  [${state}${st.lastActivity ? `, ${ago(st.lastActivity)}` : ''}]${s.attached ? '  (attached)' : ''}`);
-      print(`      ${s.cwd || st.cwd || ''}`);
+    }
+  } catch {}
+  const ago = (ms) => {
+    if (!ms) return '';
+    const m = Math.round((Date.now() - ms) / 60000);
+    return m < 60 ? `${m}m ago` : m < 2880 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
+  };
+
+  const [a1, a2] = positional;
+  if (!a1) {
+    const live = states.filter((s) => s.live);
+    if (!live.length) { print('No live agent terminals. A thread message starts one.'); return; }
+    const groups = {};
+    for (const s of live) (groups[s.group] = groups[s.group] || []).push(s);
+    print('Live agent terminals (agn attach <thread> | <agent> <thread> | <agent>):');
+    for (const [group, list] of Object.entries(groups)) {
+      const head = list[0].main ? 'main sessions' : `"${list[0].title || list[0].channel}"`;
+      print(`  ${group}  ${head}${list.some((s) => s.live.attached) ? '  (attached)' : ''}`);
+      for (const s of list) {
+        const state = s.busy ? `busy${s.queued ? `, ${s.queued} queued` : ''}` : 'idle';
+        print(`      ${s.agent || '?'}  [${state}${s.lastActivity ? `, ${ago(s.lastActivity)}` : ''}]  ${s.cwd || ''}`);
+      }
     }
     return;
   }
+
+  const matchThread = (s, t) => s.slug === t || s.channel === t || s.group === t || s.slug === rt.channelSlug(t);
+  let pick = null;
+  if (a2) pick = states.find((s) => s.agent === a1 && matchThread(s, a2));
+  else pick = states.find((s) => matchThread(s, a1) && s.live) || states.find((s) => s.agent === a1 && s.main);
+  if (!pick) { print(`No such thread or agent: ${positional.join(' ')}. Run \`agn attach\` to list them.`); process.exitCode = 1; return; }
+  if (!pick.live) { print(`${pick.agent} has no live terminal for ${pick.main ? 'its main session' : `"${pick.title || pick.channel}"`}. The next message there starts it.`); return; }
+  tmux('select-window', '-t', pick.live.id);
+  tmux('select-pane', '-t', pick.live.id);
   const env = { ...process.env };
   delete env.TMUX;   // allow attaching from inside another tmux
-  const r = spawnSync(tmuxBin, ['-L', rt.TMUX_SOCKET, 'attach-session', '-t', `=${matches[0].name}`], { stdio: 'inherit', env });
+  const r = spawnSync(tmuxBin, ['-u', '-L', rt.TMUX_SOCKET, 'attach-session', '-t', `=${pick.live.session}`], { stdio: 'inherit', env });
   process.exitCode = r.status || 0;
 }
 
@@ -1392,7 +1407,8 @@ Commands:
   models <type|agent> [--json] List the models the agent's CLI offers its signed-in account
                               (--sign-in: a type, on the device's own sign-in)
   logs [agent] [--lines N]    View daemon logs
-  attach [agent] [thread]     Open a thread's live Claude terminal (tmux runtime); lists them without args
+  attach [agent] [thread]     Open a thread's live agent terminals in tmux (one session per thread,
+                              a pane per agent); "attach <agent>" opens its main session; lists them without args
   workspace create [name]     Create a new workspace
   workspace join <token>      Join workspace with token
   workspace list              List configured workspaces

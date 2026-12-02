@@ -26,6 +26,36 @@ describe('claude tmux runtime: names', () => {
   });
 });
 
+describe('claude tmux runtime: thread sessions with a pane per agent', () => {
+  it('names a thread session and tags panes', () => {
+    assert.equal(rt.threadGroupName('channel-1', false), 'oa-channel-1');
+    assert.equal(rt.threadGroupName('dm-abc', true), 'oa-main');
+    assert.equal(rt.paneKey('ws', 'claude-planner', 'channel-1'), 'ws/claude-planner/channel-1');
+  });
+
+  const tmuxBin = ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'].find((p) => fs.existsSync(p));
+  it('opens agent panes in one session, finds them by tag, closes one', { skip: !tmuxBin }, async () => {
+    const t = new rt.Tmux(tmuxBin, `oa-test-${process.pid}`);
+    const cwd = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-pane-'));
+    try {
+      const a = await t.openPane('oa-channel-x', cwd, 'sleep 30', { key: 'w/a/x', label: 'agent-a', title: 'Thread X' });
+      const b = await t.openPane('oa-channel-x', cwd, 'sleep 30', { key: 'w/b/x', label: 'agent-b', title: 'Thread X' });
+      const c = await t.openPane('oa-channel-x', cwd, 'sleep 30', { key: 'w/c/x', label: 'agent-c', title: 'Thread X' });
+      assert.ok(a.ok && b.ok && c.ok);
+      assert.deepEqual(await t.listSessions(), ['oa-channel-x']);
+      assert.equal(await t.findPane('w/b/x'), b.pane);
+      assert.equal(await t.findPane('w/zzz/x'), null);
+      const labels = await t.run(['list-panes', '-t', '=oa-channel-x:', '-F', '#{@oa_label}']);
+      assert.deepEqual(labels.stdout.trim().split('\n').sort(), ['agent-a', 'agent-b', 'agent-c']);
+      await t.killPane(b.pane);
+      assert.equal(await t.findPane('w/b/x'), null);
+      assert.equal(await t.findPane('w/a/x'), a.pane);
+    } finally {
+      await t.run(['kill-server']);
+    }
+  });
+});
+
 describe('claude tmux runtime: launch', () => {
   it('converts the headless command to an interactive one', () => {
     const cmd = ['/bin/claude', '-p', 'hello', '--output-format', 'stream-json', '--verbose',

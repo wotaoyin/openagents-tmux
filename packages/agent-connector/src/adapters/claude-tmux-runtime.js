@@ -31,7 +31,20 @@ function channelSlug(channel) {
   return `${(clean || 'thread').slice(0, 32)}-${shortHash(raw)}`;
 }
 
-/** tmux session names may not contain '.' or ':'. */
+/**
+ * The tmux session showing a thread: one per thread, with a pane per agent.
+ * Main sessions (DMs) share one, `oa-main`.
+ */
+function threadGroupName(slug, main) {
+  return main ? 'oa-main' : `oa-${slug}`;
+}
+
+/** The tag that finds an agent's pane for a thread again: workspace/agent/channel. */
+function paneKey(workspaceId, agentName, channel) {
+  return `${workspaceId}/${agentName}/${channel}`;
+}
+
+/** The name the previous layout gave an (agent, thread) tmux session. tmux session names may not contain '.' or ':'. */
 function tmuxSessionName(agentName, slug) {
   const agent = String(agentName || 'agent').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 32);
   return `oa-${agent}-${slug}`;
@@ -498,24 +511,84 @@ class Tmux {
     return this.run(['kill-session', '-t', `=${name}`]);
   }
 
-  async capture(name) {
-    const r = await this.run(['capture-pane', '-p', '-t', `=${name}:`]);
+  // `target` below is any tmux target: a pane id (%12) or `=session:`.
+
+  async capture(target) {
+    const r = await this.run(['capture-pane', '-p', '-t', target]);
     return r.ok ? r.stdout : '';
   }
 
-  sendKeys(name, ...keys) {
-    return this.run(['send-keys', '-t', `=${name}:`, ...keys]);
+  sendKeys(target, ...keys) {
+    return this.run(['send-keys', '-t', target, ...keys]);
   }
 
   /** Bracketed paste of `text`, without pressing Enter. */
-  async paste(name, text) {
+  async paste(target, text) {
     const buf = `oa-${process.pid}-${Date.now()}`;
     const load = await this.run(['load-buffer', '-b', buf, '-'], { input: text });
     if (!load.ok) return load;
-    return this.run(['paste-buffer', '-p', '-d', '-b', buf, '-t', `=${name}:`]);
+    return this.run(['paste-buffer', '-p', '-d', '-b', buf, '-t', target]);
   }
 
-  /** Seconds since a human last typed in an attached client, or null if none is attached. */
+  /** The pane carrying `@oa_key` = key, or null. */
+  async findPane(key) {
+    const r = await this.run(['list-panes', '-a', '-F', '#{pane_id}\t#{@oa_key}']);
+    if (!r.ok) return null;
+    for (const line of r.stdout.split('\n')) {
+      const [id, k] = line.split('\t');
+      if (id && k === key) return id;
+    }
+    return null;
+  }
+
+  /**
+   * Start `command` in a new pane of session `group` (one tmux session per
+   * thread, a pane per agent), creating and styling the session if needed.
+   * The pane is tagged with `key` so it can be found again, and labelled.
+   * Returns { ok, pane, stderr }.
+   */
+  async openPane(group, cwd, command, { key, label, title }) {
+    let r;
+    if (await this.hasSession(group)) {
+      r = await this.run(['split-window', '-d', '-t', `=${group}:`, '-c', cwd, '-P', '-F', '#{pane_id}', command]);
+      // A window too full to split: give the agent its own window.
+      if (!r.ok) r = await this.run(['new-window', '-d', '-t', `=${group}:`, '-c', cwd, '-P', '-F', '#{pane_id}', command]);
+    } else {
+      r = await this.run(['new-session', '-d', '-s', group, '-x', '240', '-y', '60', '-c', cwd, '-P', '-F', '#{pane_id}', command]);
+      if (r.ok) await this.styleGroup(group, title);
+    }
+    if (!r.ok) return { ok: false, stderr: r.stderr };
+    const pane = r.stdout.trim().split('\n')[0];
+    await this.run(['set-option', '-p', '-t', pane, '@oa_key', key]);
+    await this.run(['set-option', '-p', '-t', pane, '@oa_label', label]);
+    await this.retile(pane);
+    return { ok: true, pane };
+  }
+
+  /** Labels on pane borders, the thread's title in the status bar. */
+  async styleGroup(group, title) {
+    const t = oneLine(title || group, 60).replace(/#/g, '##');
+    await this.run(['set-option', '-w', '-t', `=${group}:`, 'pane-border-status', 'top']);
+    await this.run(['set-option', '-w', '-t', `=${group}:`, 'pane-border-format', ' #{?pane_active,#[reverse],}#{@oa_label}#[default] ']);
+    await this.run(['set-option', '-w', '-t', `=${group}:`, 'automatic-rename', 'off']);
+    await this.run(['rename-window', '-t', `=${group}:`, t]);
+    await this.run(['set-option', '-t', `=${group}`, 'status-left-length', '80']);
+    await this.run(['set-option', '-t', `=${group}`, 'status-left', ` #[bold]${t}#[default] `]);
+  }
+
+  /** Re-tile the window holding `target` after a pane comes or goes. */
+  retile(target) {
+    return this.run(['select-layout', '-t', target, 'tiled']);
+  }
+
+  async killPane(pane) {
+    const win = await this.run(['display-message', '-p', '-t', pane, '#{session_name}:#{window_index}']);
+    const r = await this.run(['kill-pane', '-t', pane]);
+    if (win.ok) await this.retile(win.stdout.trim());
+    return r;
+  }
+
+  /** Seconds since a human last typed in a client attached to session `name`, or null if none is. */
   async secondsSinceClientInput(name) {
     const r = await this.run(['list-clients', '-t', `=${name}`, '-F', '#{client_activity}']);
     if (!r.ok) return null;
@@ -530,6 +603,8 @@ module.exports = {
   HOOK_EVENTS,
   channelSlug,
   tmuxSessionName,
+  threadGroupName,
+  paneKey,
   shQuote,
   buildLaunchScript,
   toInteractiveArgv,

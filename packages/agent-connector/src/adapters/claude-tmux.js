@@ -88,6 +88,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       if (!pf.ok) throw new Error(pf.message);
     }
     this._adoptThreads();
+    await this._closeLegacySessions();
     this._pumpTimer = setInterval(() => { void this._pump(); }, PUMP_INTERVAL_MS);
     this._reapTimer = setInterval(() => { void this._reapIdle(); }, REAP_INTERVAL_MS);
     this._writeThreadIndex();
@@ -180,7 +181,13 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       eventsDir: path.join(spool, 'events'),
       cwd: this._threadCwd(slug, channel),
       main: this._isMain(channel),
-      sessionName: rt.tmuxSessionName(this.agentName, slug),
+      // The thread's tmux session (a pane per agent; main sessions share
+      // oa-main) and the tag that finds this agent's pane in it.
+      sessionName: rt.threadGroupName(slug, this._isMain(channel)),
+      group: rt.threadGroupName(slug, this._isMain(channel)),
+      paneKey: rt.paneKey(this.workspaceId, this.agentName, channel),
+      paneId: null,
+      legacySession: rt.tmuxSessionName(this.agentName, slug),
       // persisted (state.json)
       sessionId: null, transcriptPath: null, transcriptOffset: 0,
       lastDeliveredAt: null, spawnMode: null, spawnModel: null, pinnedHash: null, mcpConfigFile: null,
@@ -223,7 +230,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
 
   _saveThreadState(st) {
     const data = {
-      channel: st.channel, sessionName: st.sessionName, cwd: st.cwd,
+      channel: st.channel, sessionName: st.sessionName, group: st.group, paneKey: st.paneKey, slug: st.slug, cwd: st.cwd,
       sessionId: st.sessionId, transcriptPath: st.transcriptPath, transcriptOffset: st.transcriptOffset,
       lastDeliveredAt: st.lastDeliveredAt, spawnMode: st.spawnMode, spawnModel: st.spawnModel,
       pinnedHash: st.pinnedHash, mcpConfigFile: st.mcpConfigFile,
@@ -264,7 +271,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       fs.writeFileSync(tmp, rt.buildThreadIndex(this.agentName, rows.map((st) => ({
         channel: st.channel, title: st.title, main: st.main, cwd: st.cwd, sessionId: st.sessionId,
         transcriptPath: st.transcriptPath, lastActivity: st.lastActivity, busy: !!(st.pending || st.turnActive),
-        terminal: st.sessionName,
+        terminal: st.group,
         others: st.main ? [] : this._othersInThread(st),
       }))));
       fs.renameSync(tmp, file);
@@ -298,7 +305,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   }
 
   /**
-   * Close TUIs idle longer than OPENAGENTS_TMUX_IDLE_HOURS (default 12), and
+   * Close TUIs idle longer than OPENAGENTS_TMUX_IDLE_HOURS (default 1), and
    * the least recently active idle ones beyond OPENAGENTS_TMUX_MAX_LIVE
    * (default 0: no cap). Never one mid-turn, with background tasks running,
    * or with a person attached. The next message resumes it.
@@ -306,16 +313,16 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   async _reapIdle() {
     if (!this._tmux) return;
     const env = this.agentEnv || process.env;
-    const idleHours = Number(env.OPENAGENTS_TMUX_IDLE_HOURS ?? 12);
+    const idleHours = Number(env.OPENAGENTS_TMUX_IDLE_HOURS ?? 1);
     const maxLive = Number(env.OPENAGENTS_TMUX_MAX_LIVE || 0);
     const live = [];
     for (const st of Object.values(this._threads)) {
-      if (await this._tmux.hasSession(st.sessionName)) live.push(st);
+      if (await this._alive(st)) live.push(st);
     }
     const reapable = [];
     for (const st of live) {
       if (st.pending || st.turnActive || st.backgroundTasks > 0) continue;
-      if ((await this._tmux.secondsSinceClientInput(st.sessionName)) !== null) continue;   // someone attached
+      if ((await this._clientIdleSeconds(st)) !== null) continue;   // someone attached
       reapable.push(st);
     }
     reapable.sort((a, b) => (a.lastActivity || 0) - (b.lastActivity || 0));
@@ -330,16 +337,40 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     for (const st of chosen) await this._closeSession(st, 'idle');
   }
 
+  /**
+   * The previous layout ran each (agent, thread) in its own tmux session.
+   * Close idle ones (/exit) so the next message resumes the conversation in
+   * the thread's shared tmux session; a busy one is left to finish and is
+   * closed by the reaper later.
+   */
+  async _closeLegacySessions() {
+    for (const st of this._legacyToClose || []) {
+      const name = st.legacySession;
+      if (name === st.group || !(await this._tmux.hasSession(name))) continue;
+      const pane = await this._tmux.capture(`=${name}:`);
+      if (/esc to interrupt/i.test(pane)) { this._log(`tmux: legacy session ${name} is busy; leaving it`); continue; }
+      this._log(`tmux: closing legacy session ${name}; the next message resumes it in ${st.group}`);
+      st.expectEnd = true;
+      await this._tmux.sendKeys(`=${name}:`, 'Escape');
+      await this._tmux.sendKeys(`=${name}:`, '-l', '/exit');
+      await sleep(300);
+      await this._tmux.sendKeys(`=${name}:`, 'Enter');
+      for (let i = 0; i < 20 && await this._tmux.hasSession(name); i++) await sleep(250);
+      if (await this._tmux.hasSession(name)) await this._tmux.killSession(name);
+    }
+    this._legacyToClose = [];
+  }
+
   /** End a TUI the way a person would (/exit), then make sure tmux is gone. */
   async _closeSession(st, why) {
-    this._log(`tmux: closing ${st.sessionName} (${why}); the next message resumes it`);
+    this._log(`tmux: closing ${this.agentName} in ${st.group} (${why}); the next message resumes it`);
     st.expectEnd = true;
-    await this._tmux.sendKeys(st.sessionName, 'Escape');
-    await this._tmux.sendKeys(st.sessionName, '-l', '/exit');
+    await this._keys(st, 'Escape');
+    await this._keys(st, '-l', '/exit');
     await sleep(300);
-    await this._tmux.sendKeys(st.sessionName, 'Enter');
-    for (let i = 0; i < 20 && await this._tmux.hasSession(st.sessionName); i++) await sleep(250);
-    if (await this._tmux.hasSession(st.sessionName)) await this._tmux.killSession(st.sessionName);
+    await this._keys(st, 'Enter');
+    for (let i = 0; i < 20 && await this._alive(st); i++) await sleep(250);
+    if (await this._alive(st)) await this._kill(st);
     st.ready = false;
   }
 
@@ -358,6 +389,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         st.ready = true;
         // Bring older hook settings up to date; Claude Code re-reads them.
         if (fs.existsSync(path.join(st.spool, 'settings.json'))) this._writeHookSettings(st);
+        this._legacyToClose = this._legacyToClose || [];
+        this._legacyToClose.push(st);
         this._log(`tmux: adopted thread ${saved.channel} (${st.sessionName})`);
       } catch {}
     }
@@ -621,20 +654,71 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     this._saveThreadState(st);
   }
 
+  // ------------------------------------------------------------------
+  // The agent's pane in the thread's tmux session
+  // ------------------------------------------------------------------
+
+  /** Whether the agent's pane for this thread is running (caches its id). */
+  async _alive(st) {
+    st.paneId = await this._tmux.findPane(st.paneKey);
+    return !!st.paneId;
+  }
+
+  async _target(st) {
+    if (!st.paneId) await this._alive(st);
+    return st.paneId;
+  }
+
+  async _capture(st) {
+    const t = await this._target(st);
+    return t ? this._tmux.capture(t) : '';
+  }
+
+  async _keys(st, ...keys) {
+    const t = await this._target(st);
+    return t ? this._tmux.sendKeys(t, ...keys) : { ok: false, stderr: 'no pane' };
+  }
+
+  async _paste(st, text) {
+    const t = await this._target(st);
+    return t ? this._tmux.paste(t, text) : { ok: false, stderr: 'no pane' };
+  }
+
+  async _kill(st) {
+    const t = await this._target(st);
+    st.paneId = null;
+    return t ? this._tmux.killPane(t) : { ok: true };
+  }
+
+  /** Someone typing in a client attached to the thread's tmux session. */
+  _clientIdleSeconds(st) {
+    return this._tmux.secondsSinceClientInput(st.group);
+  }
+
+  async _open(st, command) {
+    const r = await this._tmux.openPane(st.group, st.cwd, command, {
+      key: st.paneKey,
+      label: st.main ? `${this.agentName} (main)` : this.agentName,
+      title: st.main ? 'Main sessions' : (st.title || st.channel),
+    });
+    st.paneId = r.ok ? r.pane : null;
+    return r;
+  }
+
   _attachHint(st) {
     return `agn attach ${this.agentName} ${st.slug}`;
   }
 
   /** Make sure the thread has a live, ready TUI. Returns { ok, launched, error }. */
   async _ensureSession(st, { browserEnabled, glossary, pinnedHash, freshContentRef }) {
-    const alive = await this._tmux.hasSession(st.sessionName);
+    const alive = await this._alive(st);
     if (alive) {
       const modeStale = st.spawnMode && st.spawnMode !== this._effectiveMode(st.channel);
       const modelStale = (st.spawnModel || null) !== (this.workspaceModel || null) && st.spawnMode !== null;
       if ((modeStale || modelStale) && !st.turnActive) {
         this._log(`tmux: ${modeStale ? 'mode' : 'model'} changed for ${st.channel} — relaunching with resume`);
         st.expectEnd = true;
-        await this._tmux.killSession(st.sessionName);
+        await this._kill(st);
         st.ready = false;
       } else {
         st.ready = true;
@@ -720,9 +804,9 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     st.pinnedHash = pinnedHash;
     this._saveThreadState(st);
 
-    const started = await this._tmux.newSession(st.sessionName, st.cwd, `sh ${rt.shQuote(launchFile)}`);
+    const started = await this._open(st, `sh ${rt.shQuote(launchFile)}`);
     if (!started.ok) return { ok: false, error: `tmux could not start the session: ${this._redact(started.stderr.trim())}` };
-    this._log(`tmux: launched ${st.sessionName} in ${st.cwd}`);
+    this._log(`tmux: launched ${this.agentName} in ${st.group} (${st.paneId}) in ${st.cwd}`);
 
     // Wait for SessionStart; answer the trust screen for our own folder.
     const deadline = Date.now() + READY_TIMEOUT_MS;
@@ -732,10 +816,10 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     while (Date.now() < deadline) {
       await this._pump();
       if (st.ready) return { ok: true };
-      if (!(await this._tmux.hasSession(st.sessionName))) {
+      if (!(await this._alive(st))) {
         return { ok: false, diedEarly: true, error: 'Claude exited during startup.' };
       }
-      const pane = await this._tmux.capture(st.sessionName);
+      const pane = await this._capture(st);
       // st.cwd is a thread folder this adapter created, or (main session)
       // the agent's own folder, where its standard runtime already works.
       if (!trusted && rt.isTrustPrompt(pane)) {
@@ -743,12 +827,12 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         // "Yes" and confirm the cursor is there before pressing Enter.
         await sleep(500);
         for (let i = 0; i < 6 && !trusted; i++) {
-          if (rt.trustCursorOnYes(await this._tmux.capture(st.sessionName))) {
+          if (rt.trustCursorOnYes(await this._capture(st))) {
             this._log(`tmux: trusting connector-created folder ${st.cwd}`);
-            await this._tmux.sendKeys(st.sessionName, 'Enter');
+            await this._keys(st, 'Enter');
             trusted = true;
           } else {
-            await this._tmux.sendKeys(st.sessionName, 'Down');
+            await this._keys(st, 'Down');
             await sleep(400);
           }
         }
@@ -793,14 +877,14 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     st.spawnMode = this._effectiveMode(st.channel);
     st.spawnModel = this.workspaceModel || null;
     st.ready = false;
-    const started = await this._tmux.newSession(st.sessionName, st.cwd, `sh ${rt.shQuote(launchFile)}`);
+    const started = await this._open(st, `sh ${rt.shQuote(launchFile)}`);
     if (!started.ok) return { ok: false, error: `tmux could not start the session: ${this._redact(started.stderr.trim())}` };
-    this._log(`tmux: attached background session ${bg.id} in ${st.sessionName}`);
+    this._log(`tmux: attached background session ${bg.id} in ${st.group} (${st.paneId})`);
     // No SessionStart: the session is already running. Ready once the input box shows.
     const until = Date.now() + 20_000;
     while (Date.now() < until) {
-      if (!(await this._tmux.hasSession(st.sessionName))) return { ok: false, error: 'Could not open the background session.' };
-      if (/^\s*❯/m.test(await this._tmux.capture(st.sessionName))) { await sleep(500); st.ready = true; this._saveThreadState(st); return { ok: true }; }
+      if (!(await this._alive(st))) return { ok: false, error: 'Could not open the background session.' };
+      if (/^\s*❯/m.test(await this._capture(st))) { await sleep(500); st.ready = true; this._saveThreadState(st); return { ok: true }; }
       await sleep(500);
     }
     return { ok: false, error: `The background session did not open within 20s. Attach to look: ${this._attachHint(st)}` };
@@ -815,9 +899,9 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         notedBusy = true;
         await this.sendStatus(st.channel, 'Waiting for the turn running in the terminal to finish.');
       }
-      if (!(await this._tmux.hasSession(st.sessionName))) { st.turnActive = false; break; }
+      if (!(await this._alive(st))) { st.turnActive = false; break; }
       // Safety net for a missed Stop: the TUI shows "esc to interrupt" only while busy.
-      const pane = await this._tmux.capture(st.sessionName);
+      const pane = await this._capture(st);
       if (!/esc to interrupt/i.test(pane)) {
         if (Date.now() - busySince > 10_000) { st.turnActive = false; break; }
       } else {
@@ -827,7 +911,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     }
     const until = Date.now() + TYPING_MAX_WAIT_MS;
     while (Date.now() < until) {
-      const idle = await this._tmux.secondsSinceClientInput(st.sessionName);
+      const idle = await this._clientIdleSeconds(st);
       if (idle === null || idle >= TYPING_GRACE_S) break;
       await sleep(1000);
     }
@@ -835,11 +919,11 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
 
   /** Paste the prompt and press Enter until Claude reports it submitted. */
   async _deliver(st, text) {
-    const pasted = await this._tmux.paste(st.sessionName, text);
+    const pasted = await this._paste(st, text);
     if (!pasted.ok) return false;
     await sleep(300);
     for (let i = 0; i < 3; i++) {
-      await this._tmux.sendKeys(st.sessionName, 'Enter');
+      await this._keys(st, 'Enter');
       const until = Date.now() + SUBMIT_TIMEOUT_MS;
       while (Date.now() < until) {
         await this._pump();
@@ -972,7 +1056,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
 
     // Wait for the turn to end, watching for the session going away.
     const watch = setInterval(async () => {
-      if (st.pending && !(await this._tmux.hasSession(st.sessionName))) st.pending.resolve({ ended: true });
+      if (st.pending && !(await this._alive(st))) st.pending.resolve({ ended: true });
     }, 3000);
     let result;
     try { result = await outcome; } finally { clearInterval(watch); }
@@ -1019,10 +1103,10 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     let resolveTurn;
     const outcome = new Promise((r) => { resolveTurn = r; });
     st.pending = { id, text: cmd, slash: true, submitted: false, resolve: (v) => { if (st.pending && st.pending.id === id) st.pending = null; resolveTurn(v); } };
-    this._log(`tmux: running ${cmd.split(/\s/)[0]} in ${st.sessionName}`);
-    await this._tmux.sendKeys(st.sessionName, '-l', cmd);
+    this._log(`tmux: running ${cmd.split(/\s/)[0]} for ${this.agentName} in ${st.group}`);
+    await this._keys(st, '-l', cmd);
     await sleep(400);
-    await this._tmux.sendKeys(st.sessionName, 'Enter');
+    await this._keys(st, 'Enter');
     st.lastDeliveredAt = Date.parse(msg.createdAt || '') || Date.now();
     this._saveThreadState(st);
 
@@ -1042,13 +1126,13 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     const settleBy = Date.now() + 20_000;
     while (Date.now() < settleBy && quiet < 2) {
       await this._pump();
-      if (!(await this._tmux.hasSession(st.sessionName))) break;
-      quiet = /esc to interrupt/i.test(await this._tmux.capture(st.sessionName)) ? 0 : quiet + 1;
+      if (!(await this._alive(st))) break;
+      quiet = /esc to interrupt/i.test(await this._capture(st)) ? 0 : quiet + 1;
       await sleep(700);
     }
     await this._pump();
-    const alive = await this._tmux.hasSession(st.sessionName);
-    const output = alive ? rt.slashOutput(await this._tmux.capture(st.sessionName), cmd) : '';
+    const alive = await this._alive(st);
+    const output = alive ? rt.slashOutput(await this._capture(st), cmd) : '';
     if (st.pending && st.pending.id === id) st.pending = null;
     const name = cmd.split(/\s/)[0];
     const inBackground = !alive && await this._findBackgroundSession(st.sessionId);
@@ -1076,8 +1160,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     const st = this._threads[channel];
     if (!st || !(st.pending || st.turnActive)) return super._stopChannelWork(channel);
     st.userStopped = true;
-    this._log(`tmux: interrupting ${st.sessionName}`);
-    await this._tmux.sendKeys(st.sessionName, 'Escape');
+    this._log(`tmux: interrupting ${this.agentName} in ${st.group}`);
+    await this._keys(st, 'Escape');
     const until = Date.now() + 5000;
     while (Date.now() < until && (st.pending || st.turnActive)) {
       await this._pump();
@@ -1094,11 +1178,11 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       const targets = channel ? [this._threads[channel]].filter(Boolean) : Object.values(this._threads);
       for (const st of targets) {
         st.expectEnd = true;
-        await this._tmux.killSession(st.sessionName);
+        await this._kill(st);
         st.ready = false; st.turnActive = false; st.sessionId = null; st.transcriptPath = null;
         st.transcriptOffset = 0; st.lastDeliveredAt = null; st.introLevel = 'full'; st.lastSender = null;
         this._saveThreadState(st);
-        this._log(`tmux: restart killed ${st.sessionName}`);
+        this._log(`tmux: restart closed ${this.agentName} in ${st.group}`);
       }
     }
     return super._onControlAction(action, payload);
