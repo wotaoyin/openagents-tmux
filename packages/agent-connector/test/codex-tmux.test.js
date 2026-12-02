@@ -290,3 +290,40 @@ describe('tmux runtime: slash command panels', () => {
     assert.equal(rt.slashPanel('• Working (3s • esc to interrupt)\n› '), null);
   });
 });
+
+describe('codex tmux runtime: its own turn plumbing (copied from the Claude adapter)', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-cx-own-'));
+  process.env.OPENAGENTS_HOME = path.join(home, 'oa-home');
+  const make = () => createAdapter('codex', {
+    workspaceId: 'ws-unit', channelName: 'general', token: 'secret-token', agentName: 'unit-codex',
+    endpoint: 'http://127.0.0.1:9', workingDir: path.join(home, 'agent'),
+    agentEnv: { OPENAGENTS_CODEX_RUNTIME: 'tmux', OPENAGENTS_WORKSPACES_ROOT: path.join(home, 'ws'), PATH: process.env.PATH },
+  });
+
+  it('does not take methods from the Claude adapter', () => {
+    const ClaudeAdapter = require('../src/adapters/claude');
+    const a = make();
+    for (const m of ['_bailOnStopDuringTurn', '_buildChannelRecap', '_pinnedUpdatePreamble', '_queueTodoNudge', '_buildTodoNudge']) {
+      assert.notEqual(a[m], ClaudeAdapter.prototype[m], m);
+      assert.equal(typeof a[m], 'function', m);
+    }
+  });
+
+  it('queues one nudge for in-progress todos, none after a stop', async () => {
+    const a = make();
+    a.getRemainingTodos = async () => [{ content: 'write proof', status: 'in_progress' }, { content: 'later', status: 'pending' }];
+    await a._queueTodoNudge('channel-n', {});
+    await a._queueTodoNudge('channel-n', {});
+    assert.equal(a._channelQueues['channel-n'].length, 1);
+    assert.match(a._channelQueues['channel-n'][0].content, /1 remaining task\(s\)[\s\S]*write proof/);
+    a._stoppingChannels.add('channel-s');
+    assert.equal(await a._buildTodoNudge('channel-s'), null);
+  });
+
+  it('builds a recap from the thread when a session cannot be resumed', async () => {
+    const a = make();
+    a.client = { getRecentMessages: async () => [{ messageId: 'm1', senderName: 'alice', content: 'the plan is X', createdAt: '2026-12-01T00:00:00Z' }] };
+    const recap = await a._buildChannelRecap('channel-r', 'go on');
+    assert.match(recap, /recap of the conversation/);
+  });
+});

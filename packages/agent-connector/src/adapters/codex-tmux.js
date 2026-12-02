@@ -26,9 +26,9 @@ const fs = require('fs');
 const path = require('path');
 
 const CodexAdapter = require('./codex');
-const ClaudeAdapter = require('./claude');
 const { withTmuxRuntime } = require('./tmux-runtime-mixin');
-const { buildClaudeSystemPrompt } = require('./workspace-prompt');
+const { buildClaudeSystemPrompt, buildPinnedSections } = require('./workspace-prompt');
+const { sampleRecap } = require('./decision-log');
 const rt = require('./claude-tmux-runtime');
 const cx = require('./codex-tmux-runtime');
 
@@ -38,8 +38,6 @@ class CodexTmuxAdapter extends withTmuxRuntime(CodexAdapter) {
     // Workspace tools come from the OpenAgents MCP server (attachment notes,
     // pinned-knowledge updates and the system prompt are phrased for it).
     this.toolMode = 'mcp';
-    // Read by the borrowed todo nudge; Codex runs no persistent processes.
-    this._persistentProcs = {};
   }
 
   get _cliName() { return 'Codex'; }
@@ -148,16 +146,82 @@ class CodexTmuxAdapter extends withTmuxRuntime(CodexAdapter) {
     delete env.OA_WORKSPACE_TOKEN;
     return { ok: true, argv, env: rt.withUtf8Locale(env) };
   }
-}
 
-// Turn plumbing the headless Codex adapter has no counterpart for, taken
-// as-is from ClaudeAdapter (they use only BaseAdapter state): bail out of a
-// turn stopped while it was being prepared, the recap for a session that
-// could not be resumed, pinned-knowledge updates, and the unfinished-todo
-// nudge.
-for (const name of ['_bailOnStopDuringTurn', '_buildChannelRecap', '_pinnedUpdatePreamble', '_queueTodoNudge', '_buildTodoNudge']) {
-  if (!Object.prototype.hasOwnProperty.call(CodexTmuxAdapter.prototype, name)) {
-    CodexTmuxAdapter.prototype[name] = ClaudeAdapter.prototype[name];
+  // ── Turn plumbing the headless Codex adapter has no counterpart for ──
+  // Copies of ClaudeAdapter's (claude.js), kept here so a change to the
+  // Claude adapter cannot break Codex; scripts/tmux-upstream-check.js
+  // reports when the originals change.
+
+  /** A turn stopped while it was being prepared: finish the stop instead. */
+  async _bailOnStopDuringTurn(msgChannel) {
+    if (!this._stoppedBeforeStart(msgChannel)) return false;
+    await this._finishUserStop(msgChannel);
+    return true;
+  }
+
+  /** The thread recap for a session that could not be resumed. */
+  async _buildChannelRecap(channelName, currentMessage, current = null) {
+    const before = current?.messageId;
+    const [headMsgs, tailMsgs] = await Promise.all([
+      this.client.getRecentMessages(this.workspaceId, channelName, this.token, 30, { sort: 'asc' }),
+      this.client.getRecentMessages(this.workspaceId, channelName, this.token, 60, before ? { before } : {}),
+    ]);
+    const cutoff = Date.parse(current?.createdAt || '');
+    const priorOnly = (msgs) => (msgs || []).filter((m) => {
+      if (before && m.messageId === before) return false;
+      return !(Number.isFinite(cutoff) && Date.parse(m.createdAt || '') > cutoff);
+    });
+    const lines = sampleRecap(priorOnly(headMsgs), priorOnly(tailMsgs), currentMessage);
+    if (lines.length === 0) return null;
+    return (
+      'You previously worked in this channel but your prior session is no ' +
+      'longer available, so here is a recap of the conversation (its opening ' +
+      'messages and the most recent ones):\n\n' +
+      lines.join('\n')
+    );
+  }
+
+  /** Pinned knowledge changed since the session started: the new sections. */
+  _pinnedUpdatePreamble(msgChannel, glossary) {
+    const sections = buildPinnedSections({
+      toolMode: this.toolMode,
+      channelName: msgChannel,
+      mode: this._mode,
+      glossary,
+    }).join('').trim();
+    if (!sections) return '';
+    return '[Pinned knowledge was updated since this session started. The ' +
+      'sections below replace the earlier versions in your instructions — ' +
+      'treat them as current.]\n\n' + sections;
+  }
+
+  /** After a turn: queue a nudge to continue in-progress todos. */
+  async _queueTodoNudge(msgChannel, msg) {
+    if (msg._todoNudge) return;
+    const nudge = await this._buildTodoNudge(msgChannel);
+    if (!nudge) return;
+    if (!this._channelQueues[msgChannel]) this._channelQueues[msgChannel] = [];
+    if (this._channelQueues[msgChannel].some((m) => m._todoNudge)) return;
+    this._channelQueues[msgChannel].push(nudge);
+  }
+
+  async _buildTodoNudge(msgChannel) {
+    // A stop ends the plan; it does not pause it.
+    if (this._stoppingChannels.has(msgChannel)) return null;
+    try {
+      // Only explicitly active work is continued automatically.
+      const remaining = (await this.getRemainingTodos(msgChannel))
+        .filter((todo) => todo.status === 'in_progress');
+      if (remaining.length === 0) return null;
+      const items = remaining.map((t) => `- ${t.content}`).join('\n');
+      return {
+        content: `You have ${remaining.length} remaining task(s) from your plan:\n${items}\n\nPlease continue working on them.`,
+        senderType: 'system', senderName: 'system:todos',
+        sessionId: msgChannel, messageType: 'chat', _todoNudge: true,
+      };
+    } catch {
+      return null;
+    }
   }
 }
 
