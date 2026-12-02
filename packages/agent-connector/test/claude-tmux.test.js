@@ -107,6 +107,14 @@ describe('claude tmux runtime: prompts', () => {
     assert.equal(rt.slashOutput('❯ /clear\n' + ' '.repeat(60) + '0 tokens\n──────────\n❯ ', '/clear'), '');
   });
 
+  it('redacts secrets in quoted lines without eating tool names or paths', () => {
+    const secret = 'nDD5iJ2jPispVmvGuaE0BtmTnnlFUJFmRPwMrPrP0pE';
+    assert.equal(rt.redactQuoted(`curl -H "X-Workspace-Token: ${secret}" https://h/v1`, [secret]), 'curl -H "X-Workspace-Token: [REDACTED]" https://h/v1');
+    assert.equal(rt.redactQuoted('curl -H "X-Workspace-Token: otherTokenValue123456" x', []), 'curl -H "X-Workspace-Token: [REDACTED]" x');
+    assert.equal(rt.redactQuoted('select:mcp__openagents-workspace__workspace_get_agents', []), 'select:mcp__openagents-workspace__workspace_get_agents');
+    assert.equal(rt.redactQuoted('ls /x/-Users-wotaoyin-dev-OpenAgents-Workspace-Project/y', []), 'ls /x/-Users-wotaoyin-dev-OpenAgents-Workspace-Project/y');
+  });
+
   it('quotes a terminal prompt and sets a UTF-8 locale', () => {
     assert.equal(rt.terminalQuote('a\nb'), '> **Typed in the terminal:**\n> a\n> b');
     assert.equal(rt.withUtf8Locale({}).LANG, 'en_US.UTF-8');

@@ -6,7 +6,9 @@ Status: Phase 1 (Claude only). Codex is planned to follow the same shape.
 
 When an agent of type `claude` runs with `OPENAGENTS_CLAUDE_RUNTIME=tmux`, every thread it works in gets its own **long-lived, interactive Claude Code TUI** running in tmux. There is no headless `claude -p` process.
 
-- **Its own folder.** Each thread's TUI runs in `<agent working dir>/threads/<thread-slug>/`.
+- **One shared folder per thread.** Every agent on this machine that works in a thread runs its TUI in that thread's folder, `~/OpenAgents/threads/<workspace>/<thread-slug>/`. Set `OPENAGENTS_THREADS_ROOT` to use another root.
+- **Many agents, many threads.** It's OpenAgents' usual many-to-many model: each agent can be in any number of threads, and each thread can have any number of agents. Each (agent, thread) pair gets its own TUI, named `oa-<agent>-<thread>`. For several Claude TUIs in one thread, add several Claude agents (e.g. `claude-architect`, `claude-worker-1`) to it.
+- **Workspace tools come through MCP.** Skills mode writes the agent's token and identity into `.claude/skills/` of its working folder, where another agent's Claude in the shared folder could use it. So this runtime always uses the MCP tool mode, which passes them in with `--mcp-config` from outside the folder.
 - **Messages are typed in.** Thread messages addressed to the agent are pasted into the TUI as a normal prompt, followed by Enter. You can watch exactly what the agent receives. There is no per-message header: the thread is introduced once, and the sender is named only when it changes.
 - **Slash commands work from the thread.** A message that is just `/clear`, `/compact …` or `/context` (optionally after `@agent`) is typed into the TUI as a command. Its printed output is posted back to the thread.
 - **Hooks report back.** Claude Code hooks (`SessionStart`, `UserPromptSubmit`, `Stop`, `SessionEnd`, `Notification`) and a tail of the session transcript produce the same thread messages as the headless adapter:
@@ -30,14 +32,16 @@ Set the variable in the agent's `env` in `~/.openagents/daemon.yaml`:
   env: {"OPENAGENTS_AUTH_MODE":"cli_login","OPENAGENTS_CLAUDE_RUNTIME":"tmux"}
 ```
 
-To enable it for every Claude agent on the machine, run `agn env claude --set OPENAGENTS_CLAUDE_RUNTIME=tmux` instead.
+To enable it for every Claude agent on the machine, including agents added later in the Launcher, run `agn env claude --set OPENAGENTS_CLAUDE_RUNTIME=tmux` instead.
 
 The agent's type, catalog entry and server record are unchanged. `createAdapter('claude', …)` picks `ClaudeTmuxAdapter` when the variable is set. **No server change and no redeploy are needed.**
 
 ## Layout
 
 ```
-<agent working dir>/threads/<slug>/        cwd of the thread's TUI (the thread's workspace)
+~/OpenAgents/threads/<ws>/<slug>/          cwd of the thread's TUIs, shared by its agents (a thread
+                                            started before this layout keeps its old folder: Claude
+                                            resumes only sessions filed under the folder they began in)
 ~/.openagents/tmux/<ws>_<agent>/<slug>/
   state.json        channel, session id, transcript path + read offset, last delivered message time
   launch.sh         0700; exports the agent env, cd's to the thread folder, execs claude

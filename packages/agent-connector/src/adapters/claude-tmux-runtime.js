@@ -132,13 +132,14 @@ function oneLine(s, max = 120) {
  * compaction), and the sender is named only when it changed (`sender` null
  * otherwise).
  */
-function buildPastedPrompt({ intro, agentName, title, channel, sender, content }) {
+function buildPastedPrompt({ intro, agentName, title, channel, sender, content, sharedFolder }) {
   const parts = [];
   const where = `the OpenAgents thread "${oneLine(title || channel, 80)}"${title && channel ? ` (${channel})` : ''}`;
   if (intro === 'full') {
     parts.push(`[OpenAgents] You are the agent "${oneLine(agentName, 60)}" in ${where}. This terminal is that thread's live session: `
       + 'thread messages addressed to you are pasted here as prompts (the sender is named when it changes), and a person may also type here directly. '
-      + 'Your replies are posted to the thread automatically.');
+      + 'Your replies are posted to the thread automatically.'
+      + (sharedFolder ? ' Your working folder is shared with the other agents working in this thread on this machine.' : ''));
   } else if (intro === 'brief') {
     parts.push(`[OpenAgents] Reminder: this terminal is the live session of ${where}; your replies are posted to the thread.`);
   }
@@ -208,6 +209,21 @@ function slashOutput(paneText, cmd) {
   // Re-indent to the block's own left edge.
   const indent = Math.min(...out.filter((l) => l.trim()).map((l) => l.match(/^ */)[0].length));
   return out.map((l) => l.slice(Number.isFinite(indent) ? indent : 0)).join('\n').slice(0, 6000);
+}
+
+/**
+ * Redaction for lines we quote from the TUI (tool calls, typed prompts):
+ * this agent's own secret values, and `token: …`-style pairs. Not the
+ * generic long-string rule, which turns MCP tool names and Claude's project
+ * folder names into [REDACTED].
+ */
+function redactQuoted(text, secrets) {
+  let t = String(text || '');
+  for (const s of secrets || []) {
+    if (typeof s === 'string' && s.length >= 8) t = t.split(s).join('[REDACTED]');
+  }
+  return t.replace(/(authorization|api[_-]?key|x-api-key|x-workspace-token|token|bearer|secret|password|passwd)(["'\s:=]+)(?:(?:bearer|basic|token)[ \t]+)?([^\s"',}]{8,})/gi,
+    (m, k, sep) => `${k}${sep}[REDACTED]`);
 }
 
 /** A prompt typed in the terminal, as a quote to put above its reply. */
@@ -431,6 +447,7 @@ module.exports = {
   buildHookSettings,
   buildPastedPrompt,
   samePrompt,
+  redactQuoted,
   unwrapPasted,
   slashCommandIn,
   slashOutput,

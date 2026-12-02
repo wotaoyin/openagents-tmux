@@ -42,6 +42,13 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     this._sessionsFile = path.join(os.homedir(), '.openagents', 'sessions',
       `${this.workspaceId}_${this.agentName}_tmux.json`);
     this._loadSessions();
+    // Threads share one folder among all the agents working in them, so
+    // nothing agent-specific may be written there. Skills mode puts the
+    // agent's token and identity in .claude/skills/ of the working folder,
+    // where another agent's Claude could pick it up; MCP mode passes them in
+    // through --mcp-config from outside the folder.
+    if (this.toolMode !== 'mcp') this._log(`tmux: using MCP tool mode (configured: ${this.toolMode}) so the shared thread folder holds no agent credentials`);
+    this.toolMode = 'mcp';
     this._tmuxRoot = path.join(os.homedir(), '.openagents', 'tmux', `${safe(this.workspaceId)}_${safe(this.agentName)}`);
     this._threads = {};        // channel → thread state (see _thread)
     this._tmux = null;
@@ -99,8 +106,16 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   // Thread state
   // ------------------------------------------------------------------
 
+  /**
+   * The thread's folder, shared by every agent on this machine that works
+   * in the thread: <root>/<workspace>/<thread>. The root is
+   * OPENAGENTS_THREADS_ROOT, by default ~/OpenAgents/threads.
+   */
   _threadCwd(slug) {
-    return path.join(this.workingDir || require('../paths').defaultAgentWorkdir(this.agentName), 'threads', slug);
+    const env = this.agentEnv || process.env;
+    const root = String(env.OPENAGENTS_THREADS_ROOT || '').trim() || path.join(os.homedir(), 'OpenAgents', 'threads');
+    const ws = String(this.workspaceId || 'workspace').split('-')[0].replace(/[^A-Za-z0-9_-]/g, '_') || 'workspace';
+    return path.join(root, ws, slug);
   }
 
   /** The thread's state, created (and its folders made) on first use. */
@@ -129,8 +144,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     };
     this._threads[channel] = st;
     fs.mkdirSync(st.eventsDir, { recursive: true, mode: 0o700 });
-    fs.mkdirSync(st.cwd, { recursive: true });
     this._loadThreadState(st);
+    fs.mkdirSync(st.cwd, { recursive: true });
     return st;
   }
 
@@ -140,6 +155,9 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       for (const k of ['sessionId', 'transcriptPath', 'transcriptOffset', 'lastDeliveredAt', 'spawnMode', 'spawnModel', 'pinnedHash', 'mcpConfigFile', 'introLevel', 'lastSender', 'title']) {
         if (saved[k] !== undefined) st[k] = saved[k];
       }
+      // A conversation stays in the folder it started in: Claude Code
+      // resumes only sessions filed under the folder it runs in.
+      if (saved.cwd && saved.sessionId) st.cwd = saved.cwd;
     } catch {}
   }
 
@@ -286,7 +304,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
           // reply when the turn ends, so the thread shows both.
           st.externalPrompt = prompt;
           st.lastSender = 'terminal';
-          await this.sendStatus(st.channel, this._redact(`Typed in the terminal: ${rt.oneLine(rt.unwrapPasted(prompt), 300)}`));
+          await this.sendStatus(st.channel, rt.redactQuoted(`Typed in the terminal: ${rt.oneLine(rt.unwrapPasted(prompt), 300)}`, this._knownSecrets()));
         }
         break;
       }
@@ -302,7 +320,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
           // A turn we did not start (typed in the terminal, or a background
           // task reporting back): its answer belongs in the thread too, under
           // the prompt that was typed.
-          const quote = st.externalPrompt ? this._redact(rt.terminalQuote(st.externalPrompt)) : '';
+          const quote = st.externalPrompt ? rt.redactQuoted(rt.terminalQuote(st.externalPrompt), this._knownSecrets()) : '';
           st.externalPrompt = null;
           const body = [quote, reply || '(no text reply)'].filter(Boolean).join('\n\n');
           try { await this.sendResponse(st.channel, body, { model: st.responseModel || undefined }); } catch {}
@@ -390,7 +408,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       case 'todos': try { await this.sendTodos(st.channel, item.todos); } catch {} break;
       case 'tool':
         // Tool input is quoted CLI text: skills-mode curl calls carry the token.
-        try { await this.sendStatus(st.channel, this._redact(`${item.name} › ${item.preview}`)); } catch {}
+        try { await this.sendStatus(st.channel, `${item.name} › ${rt.redactQuoted(item.preview, this._knownSecrets())}`); } catch {}
         break;
       case 'interrupt':
         st.turnActive = false;
@@ -754,6 +772,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     const id = crypto.randomBytes(4).toString('hex');
     const text = rt.buildPastedPrompt({
       intro: st.introLevel, agentName: this.agentName, title: st.title, channel: msgChannel,
+      sharedFolder: st.cwd.startsWith(path.dirname(path.dirname(this._threadCwd(st.slug))) + path.sep),
       sender: sender !== st.lastSender && !/CURRENT REQUEST from /.test(turnContent) ? sender : null,
       content: turnContent,
     });

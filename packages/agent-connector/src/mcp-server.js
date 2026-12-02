@@ -790,9 +790,13 @@ class McpServer {
         const data = await this.ws.getAgents(this.workspaceId, this.token);
         const agents = data.agents || data || [];
         if (!agents.length) return text('No agents connected.');
-        const lines = agents.map((a) =>
-          `- ${a.name} (${a.type || 'unknown'}) — ${a.status || 'unknown'}${a.role ? ` [${a.role}]` : ''}`
-        );
+        // getAgents returns agentName/displayName (no name/type).
+        const lines = agents.map((a) => {
+          const name = a.agentName || a.name || 'unknown';
+          const label = a.displayName && a.displayName !== name ? ` "${a.displayName}"` : '';
+          const type = a.type || a.agentType;
+          return `- ${name}${label}${type ? ` (${type})` : ''} — ${a.status || 'unknown'}${a.role ? ` [${a.role}]` : ''}`;
+        });
         return text(lines.join('\n'));
       }
 
