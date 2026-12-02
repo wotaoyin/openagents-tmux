@@ -29,6 +29,8 @@ const READY_TIMEOUT_MS = 60_000;
 const SUBMIT_TIMEOUT_MS = 8_000;
 const TYPING_GRACE_S = 3;
 const TYPING_MAX_WAIT_MS = 30_000;
+const REAP_INTERVAL_MS = 5 * 60_000;
+const INDEX_DEBOUNCE_MS = 3000;
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -55,6 +57,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     this._pumpTimer = null;
     this._pumping = false;
     this._adopted = false;
+    this._reapTimer = null;
+    this._indexTimer = null;
   }
 
   // ------------------------------------------------------------------
@@ -85,9 +89,13 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     }
     this._adoptThreads();
     this._pumpTimer = setInterval(() => { void this._pump(); }, PUMP_INTERVAL_MS);
+    this._reapTimer = setInterval(() => { void this._reapIdle(); }, REAP_INTERVAL_MS);
+    this._writeThreadIndex();
     try {
       return await super.run();
     } finally {
+      clearInterval(this._reapTimer);
+      this._reapTimer = null;
       clearInterval(this._pumpTimer);
       this._pumpTimer = null;
     }
@@ -107,15 +115,50 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   // ------------------------------------------------------------------
 
   /**
-   * The thread's folder, shared by every agent on this machine that works
-   * in the thread: <root>/<workspace>/<thread>. The root is
-   * OPENAGENTS_THREADS_ROOT, by default ~/OpenAgents/threads.
+   * The workspace's folder on this machine: <root>/<workspace>, the root
+   * being OPENAGENTS_WORKSPACES_ROOT (default ~/OpenAgents/workspaces). It
+   * holds a CLAUDE.md every thread session inherits, shared/ for files all
+   * threads use, and threads/<thread>/ for each thread.
    */
-  _threadCwd(slug) {
+  _workspaceDir() {
     const env = this.agentEnv || process.env;
-    const root = String(env.OPENAGENTS_THREADS_ROOT || '').trim() || path.join(os.homedir(), 'OpenAgents', 'threads');
+    const root = String(env.OPENAGENTS_WORKSPACES_ROOT || '').trim() || path.join(os.homedir(), 'OpenAgents', 'workspaces');
     const ws = String(this.workspaceId || 'workspace').split('-')[0].replace(/[^A-Za-z0-9_-]/g, '_') || 'workspace';
-    return path.join(root, ws, slug);
+    return path.join(root, ws);
+  }
+
+  /** The agent's own folder (~/.openagents/agents/<name>, or its configured path). */
+  _agentDir() {
+    return this.workingDir || require('../paths').defaultAgentWorkdir(this.agentName);
+  }
+
+  /** A DM with the agent is its main session, run in the agent's own folder. */
+  _isMain(channel) {
+    return String(channel || '').startsWith('dm:');
+  }
+
+  /**
+   * Where a channel's TUI runs: a thread's folder, shared by every agent on
+   * this machine working in the thread (<workspace>/threads/<thread>), or for
+   * the main session the agent's own folder.
+   */
+  _threadCwd(slug, channel) {
+    if (this._isMain(channel)) return this._agentDir();
+    return path.join(this._workspaceDir(), 'threads', slug);
+  }
+
+  /** Create the workspace folder's skeleton once: CLAUDE.md and shared/. */
+  _ensureWorkspaceDir() {
+    const dir = this._workspaceDir();
+    try {
+      fs.mkdirSync(path.join(dir, 'shared'), { recursive: true });
+      fs.mkdirSync(path.join(dir, 'threads'), { recursive: true });
+      const md = path.join(dir, 'CLAUDE.md');
+      if (!fs.existsSync(md)) fs.writeFileSync(md, rt.workspaceClaudeMd(this.workspaceId), { flag: 'wx' });
+    } catch (e) {
+      if (e.code !== 'EEXIST') this._log(`tmux: could not set up the workspace folder ${dir}: ${e.message}`, 'warn');
+    }
+    return dir;
   }
 
   /** The thread's state, created (and its folders made) on first use. */
@@ -127,7 +170,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     st = {
       channel, slug, spool,
       eventsDir: path.join(spool, 'events'),
-      cwd: this._threadCwd(slug),
+      cwd: this._threadCwd(slug, channel),
+      main: this._isMain(channel),
       sessionName: rt.tmuxSessionName(this.agentName, slug),
       // persisted (state.json)
       sessionId: null, transcriptPath: null, transcriptOffset: 0,
@@ -141,10 +185,15 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       ready: false, turnActive: false, pending: null, userStopped: false, expectEnd: false,
       externalPrompt: null, partial: '', responseModel: null, title: null,
       endTimer: null, endedAt: 0, transcriptSince: 0,
+      // Last sign of life (hook event, transcript line, delivery), for
+      // idle reaping and the thread index; background tasks the last Stop
+      // reported (a session with work still running is never reaped).
+      lastActivity: 0, backgroundTasks: 0,
     };
     this._threads[channel] = st;
     fs.mkdirSync(st.eventsDir, { recursive: true, mode: 0o700 });
     this._loadThreadState(st);
+    if (!st.main) this._ensureWorkspaceDir();
     fs.mkdirSync(st.cwd, { recursive: true });
     return st;
   }
@@ -152,7 +201,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
   _loadThreadState(st) {
     try {
       const saved = JSON.parse(fs.readFileSync(path.join(st.spool, 'state.json'), 'utf-8'));
-      for (const k of ['sessionId', 'transcriptPath', 'transcriptOffset', 'lastDeliveredAt', 'spawnMode', 'spawnModel', 'pinnedHash', 'mcpConfigFile', 'introLevel', 'lastSender', 'title']) {
+      for (const k of ['sessionId', 'transcriptPath', 'transcriptOffset', 'lastDeliveredAt', 'spawnMode', 'spawnModel', 'pinnedHash', 'mcpConfigFile', 'introLevel', 'lastSender', 'title', 'lastActivity']) {
         if (saved[k] !== undefined) st[k] = saved[k];
       }
       // A conversation stays in the folder it started in: Claude Code
@@ -168,6 +217,11 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       lastDeliveredAt: st.lastDeliveredAt, spawnMode: st.spawnMode, spawnModel: st.spawnModel,
       pinnedHash: st.pinnedHash, mcpConfigFile: st.mcpConfigFile,
       introLevel: st.introLevel, lastSender: st.lastSender, title: st.title,
+      lastActivity: st.lastActivity, main: st.main,
+      // For `agn attach` listings.
+      busy: !!(st.pending || st.turnActive),
+      queued: (this._channelQueues && this._channelQueues[st.channel] ? this._channelQueues[st.channel].length : 0),
+      agent: this.agentName,
     };
     try {
       const tmp = path.join(st.spool, `.state.${process.pid}.tmp`);
@@ -176,6 +230,81 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     } catch (e) {
       this._log(`tmux: could not save state for ${st.channel}: ${e.message}`, 'warn');
     }
+    this._scheduleThreadIndex();
+  }
+
+  _scheduleThreadIndex() {
+    if (this._indexTimer) return;
+    this._indexTimer = setTimeout(() => { this._indexTimer = null; this._writeThreadIndex(); }, INDEX_DEBOUNCE_MS);
+    if (this._indexTimer.unref) this._indexTimer.unref();
+  }
+
+  /**
+   * THREADS.md in the agent's folder: every thread session of this agent
+   * (folder, session, transcript, last activity), for its main session to
+   * read when it does workspace-level work.
+   */
+  _writeThreadIndex() {
+    try {
+      const file = path.join(this._agentDir(), 'THREADS.md');
+      const rows = Object.values(this._threads).filter((st) => st.sessionId || st.lastActivity);
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+      const tmp = `${file}.${process.pid}.tmp`;
+      fs.writeFileSync(tmp, rt.buildThreadIndex(this.agentName, rows.map((st) => ({
+        channel: st.channel, title: st.title, main: st.main, cwd: st.cwd, sessionId: st.sessionId,
+        transcriptPath: st.transcriptPath, lastActivity: st.lastActivity, busy: !!(st.pending || st.turnActive),
+        terminal: st.sessionName,
+      }))));
+      fs.renameSync(tmp, file);
+    } catch (e) {
+      this._log(`tmux: could not write the thread index: ${e.message}`, 'warn');
+    }
+  }
+
+  /**
+   * Close TUIs idle longer than OPENAGENTS_TMUX_IDLE_HOURS (default 12), and
+   * the least recently active idle ones beyond OPENAGENTS_TMUX_MAX_LIVE
+   * (default 0: no cap). Never one mid-turn, with background tasks running,
+   * or with a person attached. The next message resumes it.
+   */
+  async _reapIdle() {
+    if (!this._tmux) return;
+    const env = this.agentEnv || process.env;
+    const idleHours = Number(env.OPENAGENTS_TMUX_IDLE_HOURS ?? 12);
+    const maxLive = Number(env.OPENAGENTS_TMUX_MAX_LIVE || 0);
+    const live = [];
+    for (const st of Object.values(this._threads)) {
+      if (await this._tmux.hasSession(st.sessionName)) live.push(st);
+    }
+    const reapable = [];
+    for (const st of live) {
+      if (st.pending || st.turnActive || st.backgroundTasks > 0) continue;
+      if ((await this._tmux.secondsSinceClientInput(st.sessionName)) !== null) continue;   // someone attached
+      reapable.push(st);
+    }
+    reapable.sort((a, b) => (a.lastActivity || 0) - (b.lastActivity || 0));
+    const now = Date.now();
+    const chosen = new Set(reapable.filter((st) => idleHours > 0 && now - (st.lastActivity || 0) > idleHours * 3600_000));
+    if (maxLive > 0) {
+      for (const st of reapable) {
+        if (live.length - chosen.size <= maxLive) break;
+        chosen.add(st);
+      }
+    }
+    for (const st of chosen) await this._closeSession(st, 'idle');
+  }
+
+  /** End a TUI the way a person would (/exit), then make sure tmux is gone. */
+  async _closeSession(st, why) {
+    this._log(`tmux: closing ${st.sessionName} (${why}); the next message resumes it`);
+    st.expectEnd = true;
+    await this._tmux.sendKeys(st.sessionName, 'Escape');
+    await this._tmux.sendKeys(st.sessionName, '-l', '/exit');
+    await sleep(300);
+    await this._tmux.sendKeys(st.sessionName, 'Enter');
+    for (let i = 0; i < 20 && await this._tmux.hasSession(st.sessionName); i++) await sleep(250);
+    if (await this._tmux.hasSession(st.sessionName)) await this._tmux.killSession(st.sessionName);
+    st.ready = false;
   }
 
   /** Pick up every thread a previous daemon left behind (live or not). */
@@ -231,14 +360,16 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       let at = Date.now();
       try { at = fs.statSync(file).mtimeMs; } catch {}
       try { ev = JSON.parse(fs.readFileSync(file, 'utf-8')); } catch {}
-      if (ev && typeof ev === 'object') ev._at = at;   // when the hook fired
+      if (ev && typeof ev === 'object') { ev._at = at; st.lastActivity = Math.max(st.lastActivity || 0, at); }   // when the hook fired
       try { fs.unlinkSync(file); } catch {}
       if (!ev || typeof ev !== 'object') continue;
       this._followSession(st, ev);
+      const turnEdge = ev.hook_event_name === 'UserPromptSubmit' || ev.hook_event_name === 'Stop';
       // The transcript is written before the hook fires; read it first so
       // thinking/tool lines land before the reply.
       if (ev.hook_event_name === 'Stop') await this._drainTranscript(st);
       await this._onHookEvent(st, ev);
+      if (turnEdge) this._saveThreadState(st);   // busy/idle for listings and THREADS.md
     }
   }
 
@@ -310,6 +441,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       }
       case 'Stop': {
         st.turnActive = false;
+        st.backgroundTasks = Array.isArray(ev.background_tasks) ? ev.background_tasks.length : 0;
         const reply = String(ev.last_assistant_message || '').trim();
         // Its transcript line can land just after this hook; don't post it
         // again as thinking below the reply.
@@ -531,11 +663,14 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     const launchFile = path.join(st.spool, 'launch.sh');
     const { argv, systemPrompt } = rt.toInteractiveArgv(built.cmd, {
       systemPromptFile, settingsFile, sessionId: newId,
-      displayName: `${this.agentName} · ${st.title || channel}`.slice(0, 80),
+      displayName: (st.main ? `${this.agentName} · main` : `${this.agentName} · ${st.title || channel}`).slice(0, 80),
+      // The main session reaches the workspace folder (its threads' folders) too.
+      addDirs: st.main ? [this._ensureWorkspaceDir()] : [],
     });
+    const role = rt.readRoleFile(this._agentDir());
     const env = rt.withUtf8Locale({ ...ClaudeAdapter._buildChildEnv(this.agentEnv || process.env), OA_TMUX_EVENTS: st.eventsDir });
     try {
-      fs.writeFileSync(systemPromptFile, systemPrompt, { mode: 0o600 });
+      fs.writeFileSync(systemPromptFile, rt.withRole(systemPrompt, role, this.agentName), { mode: 0o600 });
       this._writeHookSettings(st);
       fs.writeFileSync(launchFile, rt.buildLaunchScript({ env, cwd: st.cwd, argv }), { mode: 0o700 });
       fs.chmodSync(launchFile, 0o700);
@@ -565,8 +700,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
         return { ok: false, diedEarly: true, error: 'Claude exited during startup.' };
       }
       const pane = await this._tmux.capture(st.sessionName);
-      // st.cwd is always a folder this adapter created under threads/, so
-      // trusting it trusts nothing the user put there.
+      // st.cwd is a thread folder this adapter created, or (main session)
+      // the agent's own folder, where its standard runtime already works.
       if (!trusted && rt.isTrustPrompt(pane)) {
         // Enter on the default answer ("No, exit") quits Claude, so move to
         // "Yes" and confirm the cursor is there before pressing Enter.
@@ -772,7 +907,8 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
     const id = crypto.randomBytes(4).toString('hex');
     const text = rt.buildPastedPrompt({
       intro: st.introLevel, agentName: this.agentName, title: st.title, channel: msgChannel,
-      sharedFolder: st.cwd.startsWith(path.dirname(path.dirname(this._threadCwd(st.slug))) + path.sep),
+      main: st.main,
+      sharedFolder: !st.main && path.resolve(st.cwd) !== path.resolve(this._agentDir()),
       sender: sender !== st.lastSender && !/CURRENT REQUEST from /.test(turnContent) ? sender : null,
       content: turnContent,
     });
@@ -791,6 +927,7 @@ class ClaudeTmuxAdapter extends ClaudeAdapter {
       return;
     }
     st.lastDeliveredAt = Date.parse(msg.createdAt || '') || Date.now();
+    st.lastActivity = Date.now();
     st.introLevel = null;
     st.lastSender = sender;
     this._saveThreadState(st);

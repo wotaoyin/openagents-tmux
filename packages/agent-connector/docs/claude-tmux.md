@@ -6,7 +6,15 @@ Status: Phase 1 (Claude only). Codex is planned to follow the same shape.
 
 When an agent of type `claude` runs with `OPENAGENTS_CLAUDE_RUNTIME=tmux`, every thread it works in gets its own **long-lived, interactive Claude Code TUI** running in tmux. There is no headless `claude -p` process.
 
-- **One shared folder per thread.** Every agent on this machine that works in a thread runs its TUI in that thread's folder, `~/OpenAgents/threads/<workspace>/<thread-slug>/`. Set `OPENAGENTS_THREADS_ROOT` to use another root.
+- **Three kinds of folder.**
+  - **Agent:** each agent has its own folder (`~/.openagents/agents/<name>`, or its configured path). It holds the agent's `ROLE.md` and `THREADS.md`, and is where its main session runs.
+  - **Workspace:** each workspace has one folder, `~/OpenAgents/workspaces/<workspace>/` (`OPENAGENTS_WORKSPACES_ROOT` changes the root). It holds a `CLAUDE.md` every thread session inherits, and `shared/`.
+  - **Thread:** each thread has `<workspace>/threads/<thread>/`, shared by every agent on this machine working in it.
+- **A main session per agent.** The agent's DM conversation is its main session. It runs in the agent's folder, with the workspace folder added through `--add-dir`. `THREADS.md` lists the agent's thread sessions (folder, Claude session, transcript, last activity, busy) so the main session can read them for workspace-level work. It acts in a thread only by posting there, never by editing thread files or typing into another terminal.
+- **Roles.** `ROLE.md` in the agent's folder is appended to the system prompt of all the agent's sessions, at launch.
+- **No exclusive assignment.** Each (agent, thread) pair already has its own conversation and folder, so threads don't mix. An agent works in several threads at once, one turn at a time per thread.
+- **Idle reaping.** A TUI idle for `OPENAGENTS_TMUX_IDLE_HOURS` (default 12) is closed with `/exit`. So are the least recently active idle ones beyond `OPENAGENTS_TMUX_MAX_LIVE` (default 0, no cap). A TUI is never closed mid-turn, with background tasks running, or with someone attached. The next message resumes it.
+- **`agn attach` with no arguments** lists live terminals with their thread, busy or idle, queued messages and last activity.
 - **Many agents, many threads.** It's OpenAgents' usual many-to-many model: each agent can be in any number of threads, and each thread can have any number of agents. Each (agent, thread) pair gets its own TUI, named `oa-<agent>-<thread>`. For several Claude TUIs in one thread, add several Claude agents (e.g. `claude-architect`, `claude-worker-1`) to it.
 - **Workspace tools come through MCP.** Skills mode writes the agent's token and identity into `.claude/skills/` of its working folder, where another agent's Claude in the shared folder could use it. So this runtime always uses the MCP tool mode, which passes them in with `--mcp-config` from outside the folder.
 - **Messages are typed in.** Thread messages addressed to the agent are pasted into the TUI as a normal prompt, followed by Enter. You can watch exactly what the agent receives. There is no per-message header: the thread is introduced once, and the sender is named only when it changes.
@@ -39,7 +47,9 @@ The agent's type, catalog entry and server record are unchanged. `createAdapter(
 ## Layout
 
 ```
-~/OpenAgents/threads/<ws>/<slug>/          cwd of the thread's TUIs, shared by its agents (a thread
+~/.openagents/agents/<agent>/              agent folder: ROLE.md (yours), THREADS.md (generated), main session cwd
+~/OpenAgents/workspaces/<ws>/              workspace folder: CLAUDE.md (inherited by thread sessions), shared/
+~/OpenAgents/workspaces/<ws>/threads/<slug>/  cwd of the thread's TUIs, shared by its agents (a thread
                                             started before this layout keeps its old folder: Claude
                                             resumes only sessions filed under the folder they began in)
 ~/.openagents/tmux/<ws>_<agent>/<slug>/
@@ -80,6 +90,5 @@ Mode or model changes respawn the TUI with `--resume` while it is idle, like the
 
 - **Guest (read-only) turns** fall back to the headless `ClaudeAdapter` path, so a guest never types into the owner's live session.
 - **Permission prompts are still bypassed** in execute mode. A `Notification` hook posts a status when Claude waits for input in the terminal; relaying approvals to the thread is a later step.
-- **No idle reaping.** Sessions live until you kill or restart them.
 - **No "Open terminal" button** in the Launcher yet; use `agn attach`.
 - **No Codex** yet.

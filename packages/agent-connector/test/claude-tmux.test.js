@@ -138,6 +138,36 @@ describe('claude tmux runtime: prompts', () => {
   });
 });
 
+describe('claude tmux runtime: agent, workspace and main session', () => {
+  it('appends the role file to the system prompt', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-role-'));
+    assert.equal(rt.readRoleFile(dir), '');
+    fs.writeFileSync(path.join(dir, 'ROLE.md'), '  You plan; you never write code.  ');
+    const role = rt.readRoleFile(dir);
+    assert.equal(role, 'You plan; you never write code.');
+    assert.match(rt.withRole('SYS', role, 'claude-planner'), /^SYS\n\n# Your role \(from ROLE\.md in the folder of agent "claude-planner"\)\n\nYou plan; you never write code\.\n$/);
+    assert.equal(rt.withRole('SYS', '', 'x'), 'SYS');
+  });
+
+  it('gives the main session its own intro and the workspace folder', () => {
+    const p = rt.buildPastedPrompt({ intro: 'full', main: true, agentName: 'claude-planner', content: 'hi' });
+    assert.match(p, /this terminal is your main session/);
+    assert.match(p, /THREADS\.md/);
+    const { argv } = rt.toInteractiveArgv(['c', '-p', ''], { sessionId: 's', addDirs: ['/ws'] });
+    assert.deepEqual(argv, ['c', '--session-id', 's', '--add-dir', '/ws']);
+  });
+
+  it('writes a thread index, newest first', () => {
+    const md = rt.buildThreadIndex('claude', [
+      { channel: 'channel-1', title: 'Old', cwd: '/w/threads/channel-1', sessionId: 'a', lastActivity: 1000, terminal: 'oa-claude-channel-1' },
+      { channel: 'dm:human:x', main: true, cwd: '/agent', sessionId: 'b', lastActivity: 2000, busy: true, terminal: 'oa-claude-dm-1' },
+    ]);
+    assert.ok(md.indexOf('Main session (this folder) — busy') < md.indexOf('## Old'));
+    assert.match(md, /tmux -L openagents attach -t oa-claude-channel-1/);
+    assert.match(rt.workspaceClaudeMd('9ea52ab9-b275'), /^# OpenAgents workspace 9ea52ab9\n/);
+  });
+});
+
 describe('claude tmux runtime: transcript', () => {
   it('maps assistant text, tools and todos, and skips sidechains', () => {
     const rec = { type: 'assistant', message: { model: 'claude-opus-5-5', content: [

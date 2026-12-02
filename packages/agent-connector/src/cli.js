@@ -779,8 +779,33 @@ async function cmdAttach(_connector, _flags, positional) {
   }
   if (matches.length !== 1 || !agent) {
     if (!matches.length) { print(agent ? `No live terminal for ${agent}${thread ? ` / ${thread}` : ''}.` : 'No live agent terminals.'); return; }
+    // What each terminal is doing, from the adapter's saved thread state.
+    const pathMod = require('path');
+    const states = {};
+    const root = pathMod.join(require('os').homedir(), '.openagents', 'tmux');
+    try {
+      for (const ag of fsMod.readdirSync(root)) {
+        for (const th of fsMod.readdirSync(pathMod.join(root, ag))) {
+          try {
+            const st = JSON.parse(fsMod.readFileSync(pathMod.join(root, ag, th, 'state.json'), 'utf-8'));
+            if (st.sessionName) states[st.sessionName] = st;
+          } catch {}
+        }
+      }
+    } catch {}
+    const ago = (ms) => {
+      if (!ms) return '';
+      const m = Math.round((Date.now() - ms) / 60000);
+      return m < 60 ? `${m}m ago` : m < 2880 ? `${Math.round(m / 60)}h ago` : `${Math.round(m / 1440)}d ago`;
+    };
     print('Live agent terminals (agn attach <agent> <thread>):');
-    for (const s of matches) print(`  ${s.name}${s.attached ? '  (attached)' : ''}  ${s.cwd || ''}`);
+    for (const s of matches) {
+      const st = states[s.name] || {};
+      const what = st.main ? 'main session' : (st.title ? `"${st.title}"` : '');
+      const state = st.busy ? `busy${st.queued ? `, ${st.queued} queued` : ''}` : 'idle';
+      print(`  ${s.name}  ${what}  [${state}${st.lastActivity ? `, ${ago(st.lastActivity)}` : ''}]${s.attached ? '  (attached)' : ''}`);
+      print(`      ${s.cwd || st.cwd || ''}`);
+    }
     return;
   }
   const env = { ...process.env };
