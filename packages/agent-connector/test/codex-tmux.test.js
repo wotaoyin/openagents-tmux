@@ -188,6 +188,88 @@ describe('codex tmux runtime: turns from hook events', () => {
   });
 });
 
+describe('codex tmux runtime: messages typed into a running turn', () => {
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-cx-steer-'));
+  process.env.OPENAGENTS_HOME = path.join(home, 'oa-home');
+  const make = () => {
+    const a = createAdapter('codex', {
+      workspaceId: 'ws-unit', channelName: 'general', token: 't', agentName: 'unit-steer',
+      endpoint: 'http://127.0.0.1:9', workingDir: path.join(home, 'agent'),
+      agentEnv: { OPENAGENTS_CODEX_RUNTIME: 'tmux', OPENAGENTS_WORKSPACES_ROOT: path.join(home, 'ws'), PATH: process.env.PATH },
+    });
+    a._tmuxRoot = path.join(home, 'tmux', a.agentName);
+    a._tmuxSessionsFile = path.join(home, 'sessions.json');
+    const typed = [];
+    const sent = [];
+    a._capture = async () => '• Working (12s • esc to interrupt)';
+    a._paste = async (st, text) => { typed.push(text); return { ok: true }; };
+    a._keys = async (st, ...k) => { typed.push(k.join(' ')); return { ok: true }; };
+    a.sendStatus = async (ch, t) => { sent.push(['status', t]); };
+    a.sendResponse = async (ch, t) => { sent.push(['response', t]); };
+    a._channelBusy.add('channel-s');
+    const st = a._thread('channel-s');
+    let result;
+    st.pending = { id: 'p', text: 'first', submitted: true, resolve: (v) => { st.pending = null; result = v; } };
+    st.turnActive = true;
+    st.lastSender = 'alice';
+    return { a, st, typed, sent, result: () => result };
+  };
+  const msg = (content, extra = {}) => ({ content, sessionId: 'channel-s', senderName: 'bob', createdAt: '2026-12-02T10:00:00Z', ...extra });
+
+  it('types a message into our running turn instead of queueing it', async () => {
+    const { a, st, typed, sent } = make();
+    await a._dispatchMessage(msg('also do X'));
+    assert.deepEqual(typed, ['From bob:\nalso do X', 'Enter']);
+    assert.equal((a._channelQueues['channel-s'] || []).length, 0);
+    assert.equal(st.lastSender, 'bob');
+    assert.equal(st.lastDeliveredAt, Date.parse('2026-12-02T10:00:00Z'));
+    assert.match(sent[0][1], /Added to the running turn/);
+    // Its submission is recognised, not taken for terminal typing.
+    await a._onHookEvent(st, { hook_event_name: 'UserPromptSubmit', session_id: 'S', prompt: 'From bob:\nalso do X' });
+    assert.equal(st.steered.length, 0);
+    assert.equal(st.externalPrompt, null);
+    assert.equal(sent.filter(([, t]) => /Typed in the terminal/.test(t)).length, 0);
+  });
+
+  it('posts the reply of a typed message that started its own turn', async () => {
+    const { a, st, sent } = make();
+    await a._dispatchMessage(msg('later'));
+    await a._onHookEvent(st, { hook_event_name: 'Stop', session_id: 'S', last_assistant_message: 'first done' });
+    await a._onHookEvent(st, { hook_event_name: 'UserPromptSubmit', session_id: 'S', prompt: 'From bob:\nlater' });
+    await a._onHookEvent(st, { hook_event_name: 'Stop', session_id: 'S', last_assistant_message: 'later done' });
+    assert.deepEqual(sent.filter(([k]) => k === 'response').map(([, t]) => t), ['later done']);
+  });
+
+  it('queues routine fires, slash commands, and messages when no turn of ours runs', async () => {
+    for (const [m, setup] of [
+      [msg('/status'), null],
+      [msg('tick', { senderName: 'system:routine' }), null],
+      [msg('x'), (st) => { st.pending.slash = true; }],
+      [msg('x'), (st) => { st.pending = null; }],
+    ]) {
+      const { a, st, typed } = make();
+      if (setup) setup(st);
+      a.sendStatus = async () => {};
+      await a._dispatchMessage(m);
+      assert.deepEqual(typed, [], JSON.stringify(m));
+    }
+    const { a, typed } = make();
+    a._capture = async () => '› Ask Codex to do anything';   // the turn just ended
+    a.sendStatus = async () => {};
+    await a._dispatchMessage(msg('x'));
+    assert.deepEqual(typed, []);
+    assert.equal(a._channelQueues['channel-s'].length, 1);
+  });
+
+  it('can be turned off', async () => {
+    const { a, typed } = make();
+    a.agentEnv.OPENAGENTS_TMUX_STEER = '0';
+    a.sendStatus = async () => {};
+    await a._dispatchMessage(msg('x'));
+    assert.deepEqual(typed, []);
+  });
+});
+
 describe('codex tmux runtime: selection', () => {
   it('picks the tmux adapter only when asked', () => {
     assert.equal(wantsTmuxRuntime({ OPENAGENTS_CODEX_RUNTIME: 'tmux' }, 'codex'), true);

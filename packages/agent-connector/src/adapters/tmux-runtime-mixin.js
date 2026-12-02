@@ -76,6 +76,8 @@ function withTmuxRuntime(Base) {
     get _cliName() { return 'The agent'; }
     get _runtimeEnvVar() { return 'OPENAGENTS_<CLI>_RUNTIME'; }
     get _sessionKind() { return 'claude'; }
+    /** The TUI takes a message typed while a turn runs into that turn (Codex). */
+    get _steersMidTurn() { return false; }
 
     // ------------------------------------------------------------------
     // Session store (channel → CLI session id)
@@ -251,6 +253,10 @@ function withTmuxRuntime(Base) {
         // idle reaping and the thread index; background tasks the last Stop
         // reported (a session with work still running is never reaped).
         lastActivity: 0, backgroundTasks: 0,
+        // Messages typed into a running turn (mid-turn delivery), until the
+        // CLI reports them submitted; and the lock that keeps two from
+        // being typed at once.
+        steered: [], steerLock: null,
       };
       this._threads[channel] = st;
       fs.mkdirSync(st.eventsDir, { recursive: true, mode: 0o700 });
@@ -550,6 +556,15 @@ function withTmuxRuntime(Base) {
           st.turnActive = true;
           st.lastReplyText = null;
           const prompt = String(ev.prompt || '');
+          const steeredAt = (st.steered || []).findIndex((s) => rt.samePrompt(prompt, s.text));
+          if (steeredAt !== -1) {
+            // A message we typed into a running turn. Codex submits it after
+            // its next tool call, as part of that turn; if the turn ended
+            // first, it starts the next one, whose reply is posted as usual.
+            st.steered.splice(steeredAt, 1);
+            if (!st.pending) st.externalPrompt = null;
+            break;
+          }
           if (st.pending && !st.pending.submitted && (st.pending.slash || rt.samePrompt(prompt, st.pending.text))) {
             // Ours. A slash command that expands into a prompt (a custom
             // command or skill) submits text we did not type, so any prompt
@@ -980,6 +995,69 @@ function withTmuxRuntime(Base) {
         msg.content = block + (msg.content || '');
       } catch (e) {
         this._log(`Recent thread history unavailable for ${channel}: ${e.message}`);
+      }
+    }
+
+    /**
+     * A message for a channel whose turn is still running normally waits in
+     * BaseAdapter's queue. A CLI that takes input mid-turn gets it typed into
+     * that turn instead (see _trySteer).
+     */
+    async _dispatchMessage(msg) {
+      let channel = this.channelName || 'general';
+      if (msg.sessionId && !msg.sessionId.startsWith('openagents:') && !msg.sessionId.startsWith('agent:')) channel = msg.sessionId;
+      if (this._steersMidTurn && this._channelBusy.has(channel)) {
+        let steered = false;
+        try { steered = await this._trySteer(channel, msg); } catch (e) { this._log(`tmux: mid-turn delivery failed for ${channel}: ${e.message}`, 'warn'); }
+        if (steered) return;
+      }
+      return super._dispatchMessage(msg);
+    }
+
+    /**
+     * Type a message into the turn running in the thread's TUI, as a person
+     * would. Codex submits it after its next tool call, into the same turn,
+     * and the turn's one reply answers both. Only a turn we delivered (not
+     * one typed in the terminal or a slash command), never a routine fire, a
+     * slash command, a guest's message or one sent while a stop is under way.
+     * Returns false to leave the message to the usual queue.
+     */
+    async _trySteer(channel, msg) {
+      const env = this.agentEnv || process.env;
+      if (String(env.OPENAGENTS_TMUX_STEER || '1') === '0') return false;
+      const st = this._threads[channel];
+      if (!st || !st.pending || !st.pending.submitted || st.pending.slash || !st.turnActive) return false;
+      if (msg.senderName === 'system:routine' || msg._todoNudge || msg.senderType === 'system') return false;
+      if (this._stoppingChannels.has(channel) || this._effectiveMode(channel) === 'guest') return false;
+      if (rt.slashCommandIn(msg.content, this.agentName)) return false;
+      let content = String(msg.content || '').trim();
+      const attText = formatAttachmentsForPrompt(msg.attachments || [], this.toolMode);
+      if (attText) content = content ? content + attText : attText.trim();
+      if (!content) return false;
+
+      const prev = st.steerLock || Promise.resolve();
+      let release;
+      st.steerLock = new Promise((r) => { release = r; });
+      await prev;
+      try {
+        // Re-check: the turn may have ended while we waited.
+        if (!st.pending || !st.pending.submitted || !st.turnActive) return false;
+        if (!BUSY_RE.test(await this._capture(st))) return false;
+        const sender = msg.senderDisplayName || msg.senderName || msg.senderType || 'user';
+        const text = sender !== st.lastSender ? `From ${sender}:\n${content}` : content;
+        st.steered.push({ text, at: Date.now() });
+        if (!(await this._paste(st, text)).ok) { st.steered.pop(); return false; }
+        await sleep(300);
+        await this._keys(st, 'Enter');
+        st.lastDeliveredAt = Date.parse(msg.createdAt || '') || Date.now();
+        st.lastActivity = Date.now();
+        st.lastSender = sender;
+        this._saveThreadState(st);
+        this._log(`tmux: typed a message from ${sender} into the running turn in ${st.group}`);
+        try { await this.sendStatus(channel, `Added to the running turn: ${this._cliName} reads it after its current step and answers both in one reply.`); } catch {}
+        return true;
+      } finally {
+        release();
       }
     }
 

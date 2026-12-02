@@ -45,6 +45,8 @@ class CodexTmuxAdapter extends withTmuxRuntime(CodexAdapter) {
   get _cliName() { return 'Codex'; }
   get _runtimeEnvVar() { return 'OPENAGENTS_CODEX_RUNTIME'; }
   get _sessionKind() { return 'codex'; }
+  /** Enter while a turn runs submits the message into it, after the next tool call. */
+  get _steersMidTurn() { return true; }
 
   async _prepareTurn(channel, content) {
     await this._autoTitleAndSendStatus(channel, content);
