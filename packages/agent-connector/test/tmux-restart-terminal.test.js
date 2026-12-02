@@ -31,7 +31,7 @@ describe('tmux runtime: restart_terminal', () => {
     a.getBrowserEnabled = async () => false;
     a.client = { getSession: async () => ({ title: 'T' }) };
     a._alive = async () => open;
-    a._closeSession = async (st, why) => { calls.push(['close', why]); open = false; };
+    a._exitInPlace = async () => { calls.push(['exit']); open = false; };
     a._ensureSession = async (st, opts) => { calls.push(['ensure', !!opts.freshContentRef]); open = true; return { ok: true, launched: true, resumed }; };
     return { a, calls, sent };
   };
@@ -56,7 +56,7 @@ describe('tmux runtime: restart_terminal', () => {
     const { a, calls } = make({ alive: true });
     a._channelSessions['channel-2'] = 'S2';
     await a._onControlAction('restart_terminal', { channel: 'channel-2' });
-    assert.deepEqual(calls, [['close', 'restart'], ['ensure', true]]);
+    assert.deepEqual(calls, [['exit'], ['ensure', true]]);
   });
 
   it('does not cut off a running turn', async () => {
@@ -81,5 +81,51 @@ describe('tmux runtime: restart_terminal', () => {
     await a._onControlAction('restart_terminal', {});
     assert.deepEqual(calls, []);
     assert.deepEqual(sent, []);
+  });
+});
+
+describe('tmux runtime: a restart keeps the pane and the thread session', () => {
+  const { execFileSync } = require('child_process');
+  const rt = require('../src/adapters/claude-tmux-runtime');
+  const { whereBinary } = require('../src/paths');
+  const bin = whereBinary('tmux') || ['/opt/homebrew/bin/tmux', '/usr/local/bin/tmux', '/usr/bin/tmux'].find((p) => fs.existsSync(p));
+  const home = fs.mkdtempSync(path.join(os.tmpdir(), 'oa-rt-live-'));
+
+  it('exits the TUI with /exit and relaunches in the same pane', { skip: !bin && 'tmux not installed' }, async (t) => {
+    const socket = `oa-test-${process.pid}`;
+    const tmux = new rt.Tmux(bin, socket);
+    t.after(() => { try { execFileSync(bin, ['-L', socket, 'kill-server']); } catch {} });
+    const a = createAdapter('codex', {
+      workspaceId: 'ws-unit', channelName: 'general', token: 'secret-token', agentName: 'unit-codex',
+      endpoint: 'http://127.0.0.1:9', workingDir: path.join(home, 'agent'),
+      agentEnv: { OPENAGENTS_CODEX_RUNTIME: 'tmux', OPENAGENTS_WORKSPACES_ROOT: path.join(home, 'ws'), PATH: process.env.PATH },
+    });
+    a._tmuxRoot = path.join(home, 'tmux', a.agentName);
+    a._tmuxSessionsFile = path.join(home, 'sessions.json');
+    a._tmux = tmux;
+    const st = a._thread('channel-live');
+    fs.mkdirSync(st.cwd, { recursive: true });
+    const marker = path.join(home, 'got-exit');
+    // A stand-in TUI: exits on the line "/exit", noting it got it.
+    const fake = `sh -c 'while read l; do [ "$l" = "/exit" ] && { touch ${marker}; exit 0; }; done'`;
+    // A second agent in the same thread session, so it is not the last pane either way.
+    await tmux.openPane(st.group, st.cwd, 'sleep 60', { key: 'other', label: 'other', title: 'T' });
+    const opened = await a._open(st, fake);
+    assert.equal(opened.ok, true);
+    const pane = st.paneId;
+
+    await a._exitInPlace(st);
+    assert.ok(fs.existsSync(marker), 'the TUI got /exit');
+    assert.equal(await tmux.paneDead(pane), true);
+    assert.equal(await a._alive(st), false, 'an exited pane kept for the relaunch is not live');
+
+    const again = await a._open(st, 'sleep 60');
+    assert.equal(again.ok, true);
+    assert.equal(st.paneId, pane, 'relaunched in the same pane');
+    assert.equal(await tmux.paneDead(pane), false);
+    assert.equal(await a._alive(st), true);
+    assert.equal(await tmux.hasSession(st.group), true);
+    const remain = execFileSync(bin, ['-L', socket, 'show-options', '-p', '-t', pane, '-v', 'remain-on-exit'], { encoding: 'utf-8' }).trim();
+    assert.equal(remain, 'off', 'later exits close the pane as usual');
   });
 });

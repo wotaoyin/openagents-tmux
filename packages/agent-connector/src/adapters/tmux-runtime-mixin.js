@@ -808,6 +808,16 @@ function withTmuxRuntime(Base) {
     }
 
     async _open(st, command) {
+      // A restart in place: relaunch in the pane the TUI just left, so the
+      // thread's tmux session (and anyone attached to it) stays.
+      const reuse = st.respawnPane;
+      st.respawnPane = null;
+      if (reuse && await this._tmux.paneExists(reuse)) {
+        const rr = await this._tmux.respawnPane(reuse, st.cwd, command);
+        if (rr.ok) { st.paneId = reuse; return rr; }
+        this._log(`tmux: could not relaunch in pane ${reuse} (${rr.stderr || 'unknown error'}); opening a new one`, 'warn');
+        try { await this._tmux.killPane(reuse); } catch {}
+      }
       const r = await this._tmux.openPane(st.group, st.cwd, command, {
         key: st.paneKey,
         label: st.main ? `${this.agentName} (main)` : this.agentName,
@@ -1348,7 +1358,7 @@ function withTmuxRuntime(Base) {
       }
       st.restarting = true;
       try {
-        if (await this._alive(st)) await this._closeSession(st, 'restart');
+        if (await this._alive(st)) await this._exitInPlace(st);
         const [glossary, browserEnabled] = await Promise.all([
           this._fetchGlossary(channel),
           this.getBrowserEnabled(),
@@ -1380,7 +1390,35 @@ function withTmuxRuntime(Base) {
         try { await this.sendError(channel, `Could not restart ${cli}'s terminal: ${this._redact ? this._redact(e.message) : e.message}`); } catch {}
       } finally {
         st.restarting = false;
+        // A pane kept for the relaunch that was not used.
+        if (st.respawnPane) {
+          const pane = st.respawnPane;
+          st.respawnPane = null;
+          try { if (await this._tmux.paneExists(pane)) await this._tmux.killPane(pane); } catch {}
+        }
       }
+    }
+
+    /**
+     * Exit the TUI (/exit, as if typed) but keep its pane, which the
+     * relaunch then reuses: the thread's tmux session never empties, so a
+     * terminal attached to it stays and watches the restart.
+     */
+    async _exitInPlace(st) {
+      const pane = st.paneId || await this._target(st);
+      if (!pane) return;
+      this._log(`tmux: restarting ${this.agentName} in ${st.group} (${pane}) in place`);
+      st.expectEnd = true;
+      await this._tmux.setRemainOnExit(pane, true);
+      await this._keys(st, '-l', '/exit');
+      await sleep(300);
+      await this._keys(st, 'Enter');
+      for (let i = 0; i < 40 && !(await this._tmux.paneDead(pane)); i++) await sleep(250);
+      if (!(await this._tmux.paneDead(pane))) this._log(`tmux: ${this.agentName} did not exit within 10s; the relaunch replaces it`, 'warn');
+      else await sleep(PUMP_INTERVAL_MS + 200);   // let the pump take the exit's SessionEnd first
+      st.ready = false;
+      st.paneId = null;
+      st.respawnPane = pane;
     }
 
     async _onControlAction(action, payload) {

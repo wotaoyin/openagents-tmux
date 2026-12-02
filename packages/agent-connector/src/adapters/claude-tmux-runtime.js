@@ -558,15 +558,47 @@ class Tmux {
     return this.run(['paste-buffer', '-p', '-d', '-b', buf, '-t', target]);
   }
 
-  /** The pane carrying `@oa_key` = key, or null. */
+  /**
+   * The live pane carrying `@oa_key` = key, or null. A pane kept open after
+   * its program exited (remain-on-exit, during a restart in place) is not
+   * live.
+   */
   async findPane(key) {
-    const r = await this.run(['list-panes', '-a', '-F', '#{pane_id}\t#{@oa_key}']);
+    const r = await this.run(['list-panes', '-a', '-F', '#{pane_id}\t#{@oa_key}\t#{pane_dead}']);
     if (!r.ok) return null;
     for (const line of r.stdout.split('\n')) {
-      const [id, k] = line.split('\t');
-      if (id && k === key) return id;
+      const [id, k, dead] = line.split('\t');
+      if (id && k === key && dead !== '1') return id;
     }
     return null;
+  }
+
+  /** Whether `pane` still exists (live or kept open after its program exited). */
+  async paneExists(pane) {
+    const r = await this.run(['display-message', '-p', '-t', pane, '#{pane_id}']);
+    return r.ok && r.stdout.trim() === pane;
+  }
+
+  /** Whether the program in `pane` has exited (the pane is kept by remain-on-exit). */
+  async paneDead(pane) {
+    const r = await this.run(['display-message', '-p', '-t', pane, '#{pane_dead}']);
+    return r.ok && r.stdout.trim() === '1';
+  }
+
+  /** Keep `pane` open when its program exits (on), or close it then (off). */
+  setRemainOnExit(pane, on) {
+    return this.run(['set-option', '-p', '-t', pane, 'remain-on-exit', on ? 'on' : 'off']);
+  }
+
+  /**
+   * Run `command` in the existing `pane` (killing whatever still runs there):
+   * the pane keeps its place, tags and attached clients.
+   */
+  async respawnPane(pane, cwd, command) {
+    const r = await this.run(['respawn-pane', '-k', '-t', pane, '-c', cwd, command]);
+    if (!r.ok) return { ok: false, stderr: r.stderr };
+    await this.setRemainOnExit(pane, false);
+    return { ok: true, pane };
   }
 
   /**
