@@ -35,13 +35,13 @@ const { formatAttachmentsForPrompt } = require('./utils');
 const { pinnedFingerprint } = require('./decision-log');
 const { whereBinary, whichBinary } = require('../paths');
 const rt = require('./claude-tmux-runtime');
-const { DOCUMENT_TYPES } = require('./response-artifacts');
+const threadArtifacts = require('./thread-artifacts');
 
 const PUMP_INTERVAL_MS = 500;
 
 // What a thread reply's local links may deliver (response-artifacts.js).
 const RESPONSE_ARTIFACT_TYPES = {
-  ...DOCUMENT_TYPES,
+  ...threadArtifacts.DOCUMENT_TYPES,
   '.pdf': 'application/pdf',
   '.png': 'image/png', '.jpg': 'image/jpeg', '.jpeg': 'image/jpeg', '.gif': 'image/gif', '.webp': 'image/webp', '.svg': 'image/svg+xml',
   '.csv': 'text/csv', '.txt': 'text/plain', '.json': 'application/json',
@@ -215,7 +215,6 @@ function withTmuxRuntime(Base) {
      * another thread's folder.
      */
     _responseArtifactOptions(channel) {
-      if (this._isMain(channel)) return super._responseArtifactOptions(channel);
       const st = this._threads && this._threads[channel];
       const cwd = (st && st.cwd) || this._threadCwd(rt.channelSlug(channel), channel);
       return {
@@ -225,6 +224,15 @@ function withTmuxRuntime(Base) {
         // Agents cite a saved file as `/full/path` more often than as a link.
         codePaths: true,
       };
+    }
+
+    /** Thread replies deliver linked files from the thread's folders (above); DMs as upstream. */
+    _publishResponseArtifacts(args) {
+      if (!args.channel || this._isMain(args.channel)) return super._publishResponseArtifacts(args);
+      return threadArtifacts.publishResponseArtifacts({
+        content: args.content, upload: args.upload, onError: args.onError,
+        ...this._responseArtifactOptions(args.channel),
+      });
     }
 
     /** Create the workspace folder's skeleton once: CLAUDE.md and shared/. */

@@ -1032,7 +1032,7 @@ function buildOpenCodeSystemPrompt({ agentName, workspaceId, channelName, endpoi
     .map((s) => '\n' + s).join('');
   const tools = workspaceMcp
     ? buildClaudeMcpToolBlock() +
-      'Use workspace_publish_project to share HTML pages or reports, workspace_share_live_preview for a running local server (not a browser tab), workspace_write_file for other files (pass `path` to upload a file you saved on disk, then link the returned /v1/files/ID — a path on this machine opens for no one in the thread), and the workspace_browser_* tools for the shared browser.\n' +
+      'Use workspace_publish_project to share HTML pages or reports, workspace_share_live_preview for a running local server (not a browser tab), workspace_write_file for other files, and the workspace_browser_* tools for the shared browser.\n' +
       `If a workspace tool is missing or fails, the ${skillName} skill documents the same operations as bash + curl.\n`
     : buildApiSkillsPrompt({ endpoint, workspaceId, token, agentName, channelName, disabledModules, mode, execTool: 'bash' });
   return identity + directive + '\n' + collab + '\n' + modePrompt + pinned + '\n' + tools + '\n' + buildGuardrails();

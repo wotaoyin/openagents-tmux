@@ -2179,13 +2179,9 @@ class BaseAdapter {
     }
   }
 
-  /**
-   * Which local files a final reply's links may deliver to `channel`: the
-   * folders they must lie in (`workingDir` or `roots`), and optionally wider
-   * `types` / `maxBytes` (see response-artifacts.js).
-   */
-  _responseArtifactOptions(_channel) {
-    return { workingDir: this.workingDir };
+  /** Deliver the local files a final reply links to (response-artifacts.js); overridable. */
+  _publishResponseArtifacts({ content, upload, onError }) {
+    return publishResponseArtifacts({ content, workingDir: this.workingDir, upload, onError });
   }
 
   _replyOutbox() {
@@ -2201,8 +2197,8 @@ class BaseAdapter {
           ? await this.client.supportsMessageDelivery() : false;
         let published = { content: entry.content, attachments: [] };
         if (!(this.disabledModules || new Set()).has('files') && entry.channel && !entry.channel.startsWith('dm:') && this.client.uploadFile) {
-          published = await publishResponseArtifacts({
-            content: entry.content, ...this._responseArtifactOptions(entry.channel),
+          published = await this._publishResponseArtifacts({
+            content: entry.content, channel: entry.channel,
             upload: (filename, bytes, contentType) => this.client.uploadFile(this.workspaceId, this.token, filename, bytes, {
               contentType, source: `openagents:${this.agentName}`, channelName: entry.channel, visibility: 'inherit',
             }),

@@ -133,3 +133,25 @@ The thread's ⋮ menu → **Restart agent terminals** sends `restart_terminal` (
 - **Slash commands.** Codex prints most of them (`/status`) into the transcript; the lines between the echoed command and the input box are posted. A picker (`/model`) is reported and closed with Esc, like Claude's panels.
 - **No plan mode, no background sessions.** The headless Codex adapter has neither; a guest turn still runs headless.
 - **Codex warns** "Running without the shared background server" (the `-c` overrides need its embedded mode). It is harmless.
+
+## Updating from upstream
+
+The runtime lives in fork-only files; upstream files carry only small hooks:
+
+| Upstream file | Fork change |
+|---|---|
+| `src/adapters/index.js` | `createAdapter` asks `tmux-upstream.js` first (4 lines) |
+| `src/adapters/base.js` | `_publishResponseArtifacts` hook (one method, one call) |
+| `src/cli.js` | routes `agn attach` to `src/attach-cmd.js` |
+| `src/mcp-server.js` | `workspace_write_file` takes `path` |
+| `workspace/frontend/components/threads/thread-row-menu.tsx` | renders `ThreadTerminalMenuItems` |
+| `workspace/frontend/lib/i18n/messages/{en-US,zh-CN}.ts` | six `threads.*` strings |
+
+Everything the runtime takes from upstream is listed in `src/adapters/tmux-upstream.js`. It is checked when an agent starts: if upstream removed or renamed something, that agent runs on the upstream (headless) adapter and the log names what is missing.
+
+After `git fetch upstream && git merge upstream/develop`:
+
+1. `node --test test/tmux-upstream-contract.test.js` — the contract, the classification of every flag upstream's Claude command emits (`HEADLESS_ONLY_FLAGS` / `TUI_FLAGS` in `claude-tmux-runtime.js`), and the helpers' return shapes.
+2. `node scripts/tmux-upstream-check.js` — lists the upstream methods the runtime replaces, converts or copies whose code changed (with the `git log -L` to read). Port what the runtime needs, then `--accept`.
+3. The runtime's own tests: `node --test test/claude-tmux.test.js test/codex-tmux.test.js test/thread-artifacts.test.js test/tmux-restart-terminal.test.js`.
+4. Restart the daemon and send one message in a tmux thread.

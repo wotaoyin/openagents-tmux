@@ -9,7 +9,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { publishResponseArtifacts } = require('../src/adapters/response-artifacts');
+const { publishResponseArtifacts } = require('../src/adapters/thread-artifacts');
 const { McpServer, readLocalFileForUpload } = require('../src/mcp-server');
 const { createAdapter } = require('../src/adapters');
 
