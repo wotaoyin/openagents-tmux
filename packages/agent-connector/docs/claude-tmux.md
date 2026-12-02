@@ -104,7 +104,11 @@ Mode or model changes respawn the TUI with `--resume` while it is idle, like the
 
 - **Guest (read-only) turns** fall back to the headless `ClaudeAdapter` path, so a guest never types into the owner's live session.
 - **Permission prompts are still bypassed** in execute mode. A `Notification` hook posts a status when Claude waits for input in the terminal; relaying approvals to the thread is a later step.
-- **No "Open terminal" button** in the Launcher yet; use `agn attach`.
+- **No terminal is opened for you.** A thread's ⋮ menu has **Copy terminal command** (`agn attach <thread>`), to paste into any terminal on the agents' computer (or a web terminal reaching it).
+
+### Restarting a thread's terminals
+
+The thread's ⋮ menu → **Restart agent terminals** sends `restart_terminal` (with the channel) to each agent in the thread. An agent in tmux closes its TUI for that thread if it is open (`/exit`, killed if it does not exit) and resumes the conversation that thread began (`claude --resume` / `codex resume`), then posts a status. A thread whose TUI was never started is left alone, a running turn is not cut off, and an agent not in tmux ignores the action. A message that arrives during the restart waits for it. (The older `restart` action still starts the thread over with a fresh conversation.)
 
 ## Codex
 

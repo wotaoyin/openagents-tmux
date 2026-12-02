@@ -1117,6 +1117,8 @@ function withTmuxRuntime(Base) {
 
       this._stoppingChannels.delete(msgChannel);
       const st = this._thread(msgChannel);
+      // A terminal restart in progress finishes first (it relaunches the TUI).
+      for (let i = 0; i < 240 && st.restarting; i++) await sleep(250);
       st.userStopped = false;
       const sender = msg.senderDisplayName || msg.senderName || msg.senderType || 'user';
       this._log(`tmux: message from ${sender} in ${msgChannel}: ${content.slice(0, 80)}...`);
@@ -1325,7 +1327,67 @@ function withTmuxRuntime(Base) {
       return 'stopped';
     }
 
+    /**
+     * Restart one thread's terminal, keeping its conversation: close the TUI
+     * if it is still open, then resume the session it began for this thread.
+     * A thread whose TUI was never started is left alone, and a running turn
+     * is not cut off.
+     */
+    async _restartTerminal(channel) {
+      if (!channel || this._isMain(channel)) return;
+      const st = this._thread(channel);
+      const cli = this._cliName;
+      if (!this._channelSessions[channel] && !st.sessionId) {
+        this._log(`tmux: restart_terminal: no ${cli} session yet for ${channel}`);
+        try { await this.sendStatus(channel, `No ${cli} terminal has been started for this thread yet; the next message starts one.`); } catch {}
+        return;
+      }
+      if (st.pending || st.turnActive || st.restarting) {
+        try { await this.sendStatus(channel, `${cli} is working in this thread; its terminal was not restarted. Stop it first, or try again when it is done.`); } catch {}
+        return;
+      }
+      st.restarting = true;
+      try {
+        if (await this._alive(st)) await this._closeSession(st, 'restart');
+        const [glossary, browserEnabled] = await Promise.all([
+          this._fetchGlossary(channel),
+          this.getBrowserEnabled(),
+        ]);
+        const pinnedHash = glossary.error ? null
+          : pinnedFingerprint([{ entryId: glossary.entryId, content: glossary.content }]);
+        const glossaryOpt = (glossary.available && glossary.state === 'found' && glossary.content)
+          ? { enabled: true, entryId: glossary.entryId, content: glossary.content, scope: glossary.scope || 'channel' }
+          : null;
+        if (!st.title) {
+          try { st.title = (await this.client.getSession(this.workspaceId, channel, this.token)).title || null; } catch {}
+        }
+        const ensured = await this._ensureSession(st, {
+          browserEnabled, glossary: glossaryOpt, pinnedHash,
+          freshContentRef: { msg: null, trigger: '', prefix: null },
+        });
+        if (!ensured.ok) {
+          await this.sendError(channel, ensured.error || `${cli} did not start.`);
+          return;
+        }
+        if (pinnedHash !== null) st.pinnedHash = pinnedHash;
+        this._saveThreadState(st);
+        this._log(`tmux: restart_terminal: ${ensured.resumed ? 'resumed' : 'started'} ${cli} for ${channel}`);
+        await this.sendStatus(channel, ensured.resumed
+          ? `Restarted ${cli}'s terminal for this thread; it resumed its conversation. Attach: \`${this._attachHint(st)}\``
+          : `${cli}'s session could not be resumed, so a fresh terminal was started for this thread. Attach: \`${this._attachHint(st)}\``);
+      } catch (e) {
+        this._log(`tmux: restart_terminal failed for ${channel}: ${e.message}`, 'warn');
+        try { await this.sendError(channel, `Could not restart ${cli}'s terminal: ${this._redact ? this._redact(e.message) : e.message}`); } catch {}
+      } finally {
+        st.restarting = false;
+      }
+    }
+
     async _onControlAction(action, payload) {
+      if (action === 'restart_terminal') {
+        const channel = payload && typeof payload === 'object' ? payload.channel : null;
+        return this._restartTerminal(channel);
+      }
       if (action === 'restart') {
         const channel = payload && typeof payload === 'object' ? payload.channel : null;
         const targets = channel ? [this._threads[channel]].filter(Boolean) : Object.values(this._threads);
